@@ -42,6 +42,8 @@ LLAMA_API llama_native_ram_restore_result llama_state_seq_native_ram_restore(str
         llama_seq_id seq_id, uint32_t evaluated, const uint8_t * src, size_t size,
         const uint8_t sha256[32], uint64_t scratch_limit);
 LLAMA_API bool llama_remote_attn_backend_failed(const struct llama_context * ctx);
+// True after a failed RKVA wavefront parent cleared the context; it must be recreated.
+LLAMA_API bool llama_wavefront_context_poisoned(const struct llama_context * ctx);
 // One-shot, thread-local offer for the next context constructor. The caller
 // retains the stage handle and must clear an unconsumed offer on failure.
 LLAMA_API bool llama_remote_attn_offer_kvarn_stage(ggml_remote_attn_kvarn_stage * stage);

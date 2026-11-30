@@ -7861,8 +7861,14 @@ private:
         if (adaptive_context_unavailable) {
             return false;
         }
-        if (requested == active_context_profile) {
+        // A poisoned wavefront context refuses every decode; rebuild it even
+        // when the requested profile is already active.
+        const bool poisoned = ctx_tgt && llama_wavefront_context_poisoned(ctx_tgt);
+        if (requested == active_context_profile && !poisoned) {
             return true;
+        }
+        if (poisoned) {
+            SRV_WRN("%s", "adaptive context: recreating poisoned RKVA wavefront context\n");
         }
         if (!adaptive_slots_idle()) {
             return false;
@@ -10682,7 +10688,8 @@ private:
                     }
 
                     if (common_context_is_adaptive(params_base) &&
-                            task.context_profile != active_context_profile) {
+                            (task.context_profile != active_context_profile ||
+                             (ctx_tgt && llama_wavefront_context_poisoned(ctx_tgt)))) {
                         if (!adaptive_slots_idle()) {
                             SRV_DBG("adaptive profile transition waits for idle slots, id_task = %d\n", id_task);
                             queue_tasks.defer(std::move(task));

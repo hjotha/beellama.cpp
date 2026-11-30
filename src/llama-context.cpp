@@ -4750,6 +4750,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+            // Allocation precedes inputs and compute: a tiled parent that fails
+            // here has not touched KV, recurrent state or the remote peer.
+            wavefront_parent_alloc_failed = wavefront_parent_active;
             ret = GGML_STATUS_ALLOC_FAILED;
             memory_finish_guard.finish(ret);
             return nullptr;
@@ -5249,6 +5252,17 @@ bool llama_remote_attn_backend_failed(const llama_context * ctx) {
     return ctx && ctx->remote_attn_backend_failed();
 }
 
+bool llama_wavefront_context_poisoned(const llama_context * ctx) {
+    return ctx && ctx->wavefront_context_poisoned();
+}
+
+// ponytail: process-wide latch. A tiled 2xN256 parent needs a larger compute
+// buffer than the N256 graphs reserved at context creation (~520 vs ~157 MiB on
+// Qwen3.8-27B). When VRAM cannot grow, every later context would hit the same
+// wall after a full long prefill, so fall back to physical N256 parents for
+// the rest of the process. Restart the server to retry tiling.
+static std::atomic<bool> g_rkva_wavefront_alloc_disabled{false};
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     auto & capture = dflash2_prefill_capture;
     capture.active = capture.requested == batch_inp.tokens.size() ? capture.requested : 0;
@@ -5406,6 +5420,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (refine_wavefront) effective_ubatch = cparams.n_ubatch;
     }
     const auto eligible_parent = [&](const llama_ubatch & ub) {
+        if (g_rkva_wavefront_alloc_disabled.load(std::memory_order_relaxed)) return false;
         const auto candidate = graph_params(nullptr, ub, nullptr, ctx_type_to_graph_type(cparams.ctx_type));
         const char * reason = rkva_wavefront_fallback(candidate, true);
         if (reason && ub.n_tokens > 1) {
@@ -5513,6 +5528,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
+            if (wavefront_parent_alloc_failed && status == GGML_STATUS_ALLOC_FAILED) {
+                wavefront_parent_alloc_failed = false;
+                if (!g_rkva_wavefront_alloc_disabled.exchange(true)) {
+                    LLAMA_LOG_WARN("RKVA wavefront: tiled parent graph does not fit in VRAM; "
+                            "using physical N256 parents for the rest of this process\n");
+                }
+                // Nothing of this parent ran, so the ordinary suffix rollback
+                // below is exact. Keep the context usable instead of poisoning it.
+                wavefront_parent_active = false;
+            }
             if (wavefront_parent_active || wavefront_committed) {
                 // n_rs_seq==0 commits each tile in place. A partial tiled parent
                 // cannot be rolled back to its beginning with seq_rm(). Retire

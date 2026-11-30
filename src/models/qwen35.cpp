@@ -499,6 +499,13 @@ void llama_model_qwen35::graph::build_wavefront(const llm_graph_params & params)
         current = build_norm(current, model.output_norm, nullptr, LLM_NORM_RMS, -1);
         cb(current, "h_nextn", -1);
         res->t_h_nextn = current;
+        // Same as build_output(): out_ids is null for output-free ubatches, so
+        // a get_rows-less LM head would project every parent row (~485 MiB f32
+        // logits for N512 on a 248k vocab) and OOM the overflow prefill.
+        if (n_outputs == 0 && !cparams.embeddings) {
+            ggml_build_forward_expand(gf, current);
+            return;
+        }
         if (out_ids && !cparams.embeddings_nextn_masked) current = ggml_get_rows(ctx0, current, out_ids);
         cb(current, "result_norm", -1);
         res->t_embd = current;
@@ -710,6 +717,10 @@ void llama_model_qwen35::graph::build_wavefront(const llm_graph_params & params)
     }
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
+    if (n_outputs == 0 && !cparams.embeddings) { // see the WF128 branch above
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
     if (out_ids && !cparams.embeddings_nextn_masked) cur = ggml_get_rows(ctx0, cur, out_ids);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
