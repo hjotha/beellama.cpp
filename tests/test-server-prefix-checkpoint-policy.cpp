@@ -21,7 +21,11 @@ static batch_fixture simulate_batches(const char * opt_in, size_t initial, size_
     while (position < total) {
         size_t queued = 0;
         while (position < total && queued < batch) {
-            if (decide(opt_in, true, 256, position, queued, total, 128) == action::save) {
+            const auto next = decide(opt_in, true, 256, position, queued, total, 128);
+            if (next == action::finish_batch) {
+                break;
+            }
+            if (next == action::save) {
                 ++result.saves;
             }
             ++position;
@@ -53,11 +57,11 @@ int main() {
     REQUIRE(decide("1", true, 102400, 102399, 0, 102401, 98304) == action::proceed);
     REQUIRE(decide("1", true, 102400, 102400, 0, 102400, 98304) == action::proceed);
     REQUIRE(decide("1", true, 102400, 102400, 0, 102401, 102401) == action::proceed);
-    REQUIRE(decide("1", true, 102400, 102400, 1, 102401, 98304) == action::proceed);
+    REQUIRE(decide("1", true, 102400, 102400, 1, 102401, 98304) == action::finish_batch);
     REQUIRE(decide("1", true, 102400, 102400, 0, 102401, 98304) == action::save);
     REQUIRE(decide("1", true, 102400, 102401, 0, 102500, 98304) == action::proceed);
-    // A batch crossing P continues unchanged; queued tokens are not a state.
-    REQUIRE(decide("1", true, 256, 256, 17, 300, 128) == action::proceed);
+    // The boundary is saved only after the queued tokens are evaluated.
+    REQUIRE(decide("1", true, 256, 256, 17, 300, 128) == action::finish_batch);
     REQUIRE(decide("1", true, 256, 256, 0, 300, 128) == action::save);
     REQUIRE(decide("1", true, 0, 0, 0, 300, 1) == action::proceed);
 
@@ -67,12 +71,14 @@ int main() {
     REQUIRE(aligned_on.saves == 1);
     const auto crossed_off = simulate_batches(nullptr, 255, 300, 64);
     const auto crossed_on = simulate_batches("1", 255, 300, 64);
-    REQUIRE(crossed_off.sizes == crossed_on.sizes);
-    REQUIRE(crossed_on.saves == 0);
+    REQUIRE(crossed_off.sizes == std::vector<size_t>{45});
+    REQUIRE((crossed_on.sizes == std::vector<size_t>{1, 44}));
+    REQUIRE(crossed_on.saves == 1);
     const auto unaligned_off = simulate_batches(nullptr, 0, 300, 100);
     const auto unaligned_on = simulate_batches("1", 0, 300, 100);
-    REQUIRE(unaligned_off.sizes == unaligned_on.sizes);
-    REQUIRE(unaligned_on.saves == 0);
+    REQUIRE((unaligned_off.sizes == std::vector<size_t>{100, 100, 100}));
+    REQUIRE((unaligned_on.sizes == std::vector<size_t>{100, 100, 56, 44}));
+    REQUIRE(unaligned_on.saves == 1);
 
     constexpr std::string_view pure = "auto-0123456789abcdef-0123456789abcdef-102399.bin";
     constexpr std::string_view compatible = "auto-0123456789abcdef-0123456789abcdef-102400-split-102400-162816-0123456789abcdef.bin";

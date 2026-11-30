@@ -8701,6 +8701,12 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
     if (native_active && !remote_native_kvarn_snapshot_supported()) {
         throw std::runtime_error("native KVarN4 overflow FULL snapshots require the negotiated revision-3 disk snapshot capability; refusing Q4 bookkeeping state");
     }
+    if (native_active && memory && io.native_expected_tokens() == 0) {
+        // Size probes (state_seq_get_size, checkpoints) use writers that do not
+        // carry the evaluated extent; without it the native FULL validator sees
+        // count=0 and rejects every overflow-resident sequence.
+        io.set_native_expected_tokens(uint32_t(memory->seq_pos_max(seq_id) + 1));
+    }
     if (memory) {
         // The native FULL export appends the RKVK trailer after this body. Mark
         // the memory write so the native-row guard does not reject the local

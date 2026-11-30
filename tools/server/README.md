@@ -2920,8 +2920,9 @@ python3 gauntlet/test-adaptive-stream-conversion.py \
 
 With `--slot-save-auto` and a configured slot-save path, set
 `LLAMA_SLOT_SAVE_SPLIT_PREFIX=1` to publish a complete, local-only checkpoint
-at the split boundary P when a new text prompt crosses into native overflow
-and the preceding prefill batch naturally ends exactly at P.
+at the split boundary P when a new text prompt crosses into native overflow.
+If a prefill batch would cross P, the server ends that batch at P and saves
+the evaluated prefix before queuing overflow tokens.
 It applies to one sequence and a target-only context. The checkpoint has a
 split envelope with an empty overflow; it is not a pure-layout snapshot. A
 split destination must have matching P and C, model, RoPE and cache layout.

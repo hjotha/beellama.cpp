@@ -8,7 +8,7 @@
 
 namespace server_prefix_checkpoint_policy {
 
-enum class action { proceed, save };
+enum class action { proceed, finish_batch, save };
 
 inline bool may_adopt_owner(bool position_split, bool restored_full) {
     return !position_split || restored_full;
@@ -70,16 +70,15 @@ inline bool checkpoint_geometry_compatible(std::string_view path, uint32_t p, ui
     return source_p == p && source_c == c;
 }
 
-// Only save when prefill has naturally finished a batch exactly at P. Never
-// split a batch to create a checkpoint. The caller checks the live memory.
+// Stop before the first overflow token so the next pass can save evaluated state at P.
 inline action decide(const char * opt_in, bool eligible, uint32_t p,
         std::size_t prompt_tokens, std::size_t queued_tokens,
         std::size_t total_tokens, std::size_t block) {
     if (!opt_in || std::strcmp(opt_in, "1") != 0 || !eligible || !p ||
-            block > p || total_tokens <= p || prompt_tokens != p || queued_tokens != 0) {
+            block > p || total_tokens <= p || prompt_tokens != p) {
         return action::proceed;
     }
-    return action::save;
+    return queued_tokens != 0 ? action::finish_batch : action::save;
 }
 
 } // namespace server_prefix_checkpoint_policy

@@ -13400,12 +13400,14 @@ private:
                         // Publish a complete local-only state before the first
                         // native overflow append. The split envelope remains
                         // truthful; the normal same-layout restore consumes it.
-                        // Only save if the preceding batch naturally ended at P.
-                        // Never split a batch or save queued, unevaluated tokens.
+                        // Finish queued local work at P before saving it.
                         const auto prefix_action = server_prefix_checkpoint_policy::decide(
                                 split_prefix_opt, prefix_checkpoint_eligible,
                                 slot.position_split_p, slot.prompt.n_tokens(), batch.size() - n_tokens_prev,
                                 slot.task->n_tokens(), auto_index_block(params_base.slot_save_block));
+                        if (prefix_action == server_prefix_checkpoint_policy::action::finish_batch) {
+                            break;
+                        }
                         if (prefix_action == server_prefix_checkpoint_policy::action::save) {
                             llama_synchronize(ctx_tgt);
                             if (!llama_remote_native_kvarn_transient_active(ctx_tgt) &&
