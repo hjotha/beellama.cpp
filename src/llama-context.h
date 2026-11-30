@@ -280,6 +280,7 @@ struct llama_context {
     bool remote_native_kvarn_enabled() const;
     bool remote_native_companion_failed() const;
     bool remote_attn_backend_failed() const;
+    bool wavefront_context_poisoned() const { return wavefront_poisoned; }
     bool remote_native_kvarn_records_enabled() const;
     bool remote_native_kvarn_can_rewind() const;
     bool remote_native_kvarn_transient_active() const;
@@ -422,6 +423,7 @@ private:
     bool wavefront_parent_active = false;
     bool wavefront_committed = false;
     bool wavefront_poisoned = false;
+    bool wavefront_parent_alloc_failed = false; // tiled parent failed before any of its work ran
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
