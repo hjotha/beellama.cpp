@@ -6,6 +6,7 @@
 #include "llama-memory.h"
 #include "llama-sequence-group.h"
 
+#include <array>
 #include <cmath>
 
 //
@@ -32,7 +33,8 @@ class llama_kv_cache_paged : public llama_memory_i {
               float          watermark,  // percentage
               uint32_t       initial_gpu_blocks,
               uint32_t       growth_gpu_blocks,
-              bool           dynamic_spill);
+              bool           dynamic_spill,
+              const llama_kvarn_params * kvarn = nullptr);
 
     void init(const std::vector<ggml_backend_t> & layer_backends,
               ggml_backend_t backend_cpu,
@@ -52,7 +54,7 @@ class llama_kv_cache_paged : public llama_memory_i {
     // Prepare the llama-server context path. The scheduler path continues to
     // provide its own llama_paged_batch_info.
     bool prepare_batch(const llama_batch & batch);
-    bool build_batch_info(const llama_ubatch & ubatch, llama_paged_batch_info & info) const;
+    bool build_batch_info(const llama_ubatch & ubatch, llama_paged_batch_info & info);
     void commit_batch(const llama_ubatch & ubatch);
 
     void set_paged_batch_info(const llama_paged_batch_info * info);
@@ -61,6 +63,11 @@ class llama_kv_cache_paged : public llama_memory_i {
     uint32_t get_num_gpu_blocks() const;
     uint32_t freeze_physical_capacity();
     uint64_t get_storage_generation() const { return storage_generation; }
+    bool uses_kvarn() const { return kvarn_stage_groups != 0; }
+    static size_t kvarn_block_bytes(uint32_t head_dim, uint32_t n_heads);
+    uint32_t kvarn_stage_slot(llama_seq_id seq_id, uint32_t logical_page) const;
+    struct ggml_tensor * kvarn_view(struct ggml_context * ctx, int32_t il, bool value,
+            struct ggml_tensor * current, struct ggml_tensor * write, struct ggml_tensor * read) const;
 
     // SnapKV-style selective page retention.
     void configure_snapkv(bool enabled, uint32_t observation_window, uint32_t recent_tokens,
@@ -93,6 +100,7 @@ class llama_kv_cache_paged : public llama_memory_i {
     void clear(bool data) override;
 
     bool seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override;
+    bool can_remove(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
 
     bool seq_rm_cell(llama_seq_id /*seq_id*/, uint32_t /*cell_idx*/) override { return false; }
     int cells_at_pos(llama_seq_id /*seq_id*/, llama_pos /*pos*/, uint32_t * /*cell_indices*/, int /*n_max*/) override { return 0; }
@@ -135,13 +143,17 @@ class llama_kv_cache_paged : public llama_memory_i {
     void set_seq_max_pos(llama_seq_id seq_id, llama_pos new_max);
 
   private:
+    // Ordinary KV uses just the first tensor. KVarN has contiguous K/V record
+    // arenas followed by separate K/V staging arenas.
+    using layer_tensors = std::array<ggml_tensor *, 4>;
+
     struct layer_storage {
         ggml_backend_t original_backend = nullptr;
         ggml_backend_t candidate_backend = nullptr;
         ggml_backend_t backend = nullptr;
         ggml_context_ptr ctx;
         ggml_backend_buffer_ptr buf;
-        struct ggml_tensor * tensor = nullptr;
+        layer_tensors tensors = {};
         uint32_t capacity = 0;
     };
 
@@ -154,6 +166,7 @@ class llama_kv_cache_paged : public llama_memory_i {
     uint32_t required_gpu_capacity() const;
     struct ggml_tensor * get_cpu_tensor(int layer_idx) const;
     struct ggml_tensor * create_layer_tensor(struct ggml_context * ctx, enum ggml_type type, uint32_t num_blocks) const;
+    layer_tensors create_layer_tensors(struct ggml_context * ctx, uint32_t num_blocks) const;
     bool reset_layer_storage(layer_storage & storage, ggml_backend_t target_backend, uint32_t num_blocks, size_t bytes_to_copy);
     bool ensure_physical_capacity(uint32_t required_blocks, bool rebalance = false);
     void maybe_restore_initial_storage();
@@ -177,6 +190,10 @@ class llama_kv_cache_paged : public llama_memory_i {
     std::vector<ggml_backend_t> spill_backends;
 
     enum ggml_type kv_type;
+    uint32_t kvarn_stage_groups = 0;
+    uint32_t kvarn_stage_per_seq = 0;
+    int32_t kvarn_sinkhorn_iters = 0;
+    std::vector<int32_t> kvarn_stage_pages;
 
     llama_block_manager block_manager;
 
@@ -298,6 +315,11 @@ class llama_kv_cache_paged_context : public llama_memory_context_i {
 
     struct ggml_tensor * get_k(int layer_idx) const;
     struct ggml_tensor * get_v(int layer_idx) const;
+    int32_t get_kvarn_n_kv() const;
+    void set_kvarn_inputs(const llama_ubatch & ubatch, struct ggml_tensor * write,
+            struct ggml_tensor * read, struct ggml_tensor * mask) const;
+    struct ggml_tensor * kvarn_view(struct ggml_context * ctx, int32_t il, bool value,
+            struct ggml_tensor * current, struct ggml_tensor * write, struct ggml_tensor * read) const;
 
     //
     // llama_memory_context_i

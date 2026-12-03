@@ -34,7 +34,8 @@ llama_memory_hybrid_paged::llama_memory_hybrid_paged(
                      bool   dynamic_spill,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+    const llama_kvarn_params * kvarn) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache_paged(
         hparams.n_embd_head_v(),
@@ -63,7 +64,7 @@ llama_memory_hybrid_paged::llama_memory_hybrid_paged(
     )) {
     mem_attn->init(
         layer_backends, kv_backends, backend_cpu, type_kv,
-        n_gpu_blocks, n_cpu_blocks, watermark, initial_gpu_blocks, growth_gpu_blocks, dynamic_spill);
+        n_gpu_blocks, n_cpu_blocks, watermark, initial_gpu_blocks, growth_gpu_blocks, dynamic_spill, kvarn);
 }
 
 llama_memory_context_ptr llama_memory_hybrid_paged::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -145,6 +146,9 @@ void llama_memory_hybrid_paged::clear(bool data) {
 }
 
 bool llama_memory_hybrid_paged::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (!mem_attn->can_remove(seq_id, p0, p1)) {
+        return false;
+    }
     // Try removing from the recurrent cache first since it may fail. If it does
     // fail, the cache will not have been mutated.
     if (!mem_recr->seq_rm(seq_id, p0, p1)) {

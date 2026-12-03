@@ -606,6 +606,7 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
+    bool can_reuse_for(const llama_kv_cache_paged_context * next, const llama_ubatch & ubatch);
 
     // The tensors the attention kernel will actually use
     ggml_tensor * paged_write_slots   = nullptr;
@@ -613,6 +614,10 @@ public:
     ggml_tensor * paged_context_lens  = nullptr;
     ggml_tensor * paged_batch_offsets = nullptr;
     ggml_tensor * paged_batch_lens    = nullptr;
+
+    ggml_tensor * kvarn_write = nullptr;
+    ggml_tensor * kvarn_read  = nullptr;
+    ggml_tensor * kvarn_mask  = nullptr;
 
     std::vector<ggml_tensor *> paged_attn_nodes;
 

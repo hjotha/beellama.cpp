@@ -149,6 +149,15 @@ length are capped to that length. A smaller value reduces peak transient scratch
 but adds partial-softmax merges and changes floating-point reduction order. It
 does not alter context or persistent KV-cache capacity.
 
+On causal Qwen3.5-family target contexts, use `--kv-paged --kv-block-size 128
+--cache-type-k kvarn4 --cache-type-v kvarn4 --no-kv-unified` for a shared paged
+pool on CPU or CUDA. Use equal batch and micro-batch sizes and one bookkeeping
+CPU block. Each completed page beyond the first becomes one native KVarN4
+record group. The first page and recent writable pages use FP16 staging.
+`--kv-paged-prealloc-max` sizes the pool using KVarN record bytes. SnapKV, host
+page swapping, layer migration, remote attention and exact KV tails are
+unsupported with this layout.
+
 On HIP/ROCm, KVarN prompt prefill defaults to the F32-accumulator WMMA route
 on arches whose tiles accumulate in fp32 (RDNA3/gfx11); RDNA4 stays on the
 portable route until its fp32 tiles qualify. `GGML_KVARN_AMD_PROMPT_PORTABLE`

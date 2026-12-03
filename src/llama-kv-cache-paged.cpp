@@ -1,12 +1,14 @@
 #include "llama-kv-cache-paged.h"
 
 #include "llama-impl.h"
+#include "llama-kvarn.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 
 // SNAPKVDBG metrics are parsed by the benchmark harness; only emit when asked.
 static bool snapkv_debug_enabled() {
@@ -53,7 +55,8 @@ void llama_kv_cache_paged::init(const std::vector<ggml_backend_t> & layer_backen
                                 float          watermark,
                                 uint32_t       initial_gpu_blocks,
                                 uint32_t       growth_gpu_blocks,
-                                bool           dynamic_spill) {
+                                bool           dynamic_spill,
+                                const llama_kvarn_params * kvarn) {
     GGML_ASSERT(backend_cpu && "backend_cpu is nullptr");
 
     GGML_ASSERT(n_gpu_blocks && "n_gpu_blocks need to be greater than 0.");
@@ -71,16 +74,27 @@ void llama_kv_cache_paged::init(const std::vector<ggml_backend_t> & layer_backen
         growth_gpu_blocks == 0 ? initial_num_gpu_blocks : growth_gpu_blocks, n_gpu_blocks))
                                            : n_gpu_blocks;
     gpu_watermark_num_blocks = std::ceil(num_gpu_blocks * watermark);
-    kv_type        = type;
-    cpu_backend    = backend_cpu;
-    GGML_ASSERT(kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_Q4_0 || kv_type == GGML_TYPE_Q8_0);
-    GGML_ASSERT(head_dim % ggml_blck_size(kv_type) == 0 && "paged KV head_dim must align to the quantization block size");
-    const size_t row_bytes = ggml_row_size(kv_type, head_dim);
-    block_bytes = (size_t) 2 * block_size * n_heads_kv * row_bytes;
-
-    LLAMA_LOG_INFO(
-        "%s: type=%s, bytes_per_row=%zu, bytes_per_block=%zu\n",
-        __func__, ggml_type_name(kv_type), row_bytes, block_bytes);
+    kv_type     = type;
+    cpu_backend = backend_cpu;
+    if (kvarn && kvarn->type == LLAMA_KVARN_K4V4_G128) {
+        GGML_ASSERT(block_size == KVAR_N_GROUP);
+        // Keep the first page in FP16. The ring covers every page that a
+        // micro-batch may touch and retains recent pages for suffix rollback.
+        kvarn_stage_per_seq = 1 + (n_ubatch + block_size - 1) / block_size + 2;
+        kvarn_stage_groups = std::max(2u, n_seq_max * kvarn_stage_per_seq);
+        kvarn_stage_pages.assign(kvarn_stage_groups, -1);
+        kvarn_sinkhorn_iters = kvarn->sinkhorn_iters;
+        block_bytes = kvarn_block_bytes(head_dim, n_heads_kv);
+        LLAMA_LOG_INFO("%s: type=kvarn4, bytes_per_block=%zu, stage_groups=%u\n",
+                __func__, block_bytes, kvarn_stage_groups);
+    } else {
+        GGML_ASSERT(kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_Q4_0 || kv_type == GGML_TYPE_Q8_0);
+        GGML_ASSERT(head_dim % ggml_blck_size(kv_type) == 0 && "paged KV head_dim must align to the quantization block size");
+        const size_t row_bytes = ggml_row_size(kv_type, head_dim);
+        block_bytes = (size_t) 2 * block_size * n_heads_kv * row_bytes;
+        LLAMA_LOG_INFO("%s: type=%s, bytes_per_row=%zu, bytes_per_block=%zu\n",
+                __func__, ggml_type_name(kv_type), row_bytes, block_bytes);
+    }
 
     kv_gpu_layers.clear();
     kv_gpu_layers.resize(n_layers);
@@ -92,7 +106,8 @@ void llama_kv_cache_paged::init(const std::vector<ggml_backend_t> & layer_backen
     std::iota(free_gpu_ids.begin(), free_gpu_ids.end(), 0);
     gpu_block_ref_counts.assign(num_gpu_blocks, 0);
     for (ggml_backend_t backend : candidate_backends) {
-        if (backend != nullptr && std::find(spill_backends.begin(), spill_backends.end(), backend) == spill_backends.end()) {
+        if (!uses_kvarn() && backend != nullptr &&
+                std::find(spill_backends.begin(), spill_backends.end(), backend) == spill_backends.end()) {
             spill_backends.push_back(backend);
         }
     }
@@ -131,6 +146,12 @@ void llama_kv_cache_paged::init(const std::vector<ggml_backend_t> & layer_backen
         attn_layer_ids.push_back(il);
     }
 
+    // The block manager is also used when host swapping is unavailable.
+    block_manager.init(n_gpu_blocks, n_cpu_blocks, watermark);
+    if (uses_kvarn()) {
+        return;
+    }
+
     // Set up CPU context and tensor (for swapping)
     struct ggml_init_params cpu_params;
     cpu_params.mem_size           = ggml_tensor_overhead() * 5 * attn_layer_ids.size();
@@ -150,8 +171,6 @@ void llama_kv_cache_paged::init(const std::vector<ggml_backend_t> & layer_backen
         GGML_ASSERT(kv_cpu_layers[i]->buffer && "CPU layer tensor has null buffer");
     }
 
-    // Setting up our block accountant
-    block_manager.init(n_gpu_blocks, n_cpu_blocks, watermark);
 }
 
 bool llama_kv_cache_paged::has_free_gpu_blocks(uint32_t num_requested_blocks, bool ignore_watermark) const {
@@ -213,6 +232,36 @@ struct ggml_tensor * llama_kv_cache_paged::create_layer_tensor(struct ggml_conte
     return ggml_new_tensor_4d(ctx, type, head_dim, block_size, 2 * n_heads_kv, num_blocks);
 }
 
+size_t llama_kv_cache_paged::kvarn_block_bytes(uint32_t head_dim, uint32_t n_heads) {
+    llama_kvarn_geometry geo = {};
+    if (!llama_kvarn_geometry_for(head_dim, geo)) {
+        throw std::invalid_argument("unsupported paged KVarN head dimension");
+    }
+    return (llama_kvarn_make_record_layout(geo.record_dim, 4, false).record_bytes +
+            llama_kvarn_make_record_layout(geo.record_dim, 4, true).record_bytes) * geo.head_slices * n_heads;
+}
+
+llama_kv_cache_paged::layer_tensors llama_kv_cache_paged::create_layer_tensors(
+        ggml_context * ctx, uint32_t num_blocks) const {
+    if (!uses_kvarn()) {
+        return { create_layer_tensor(ctx, kv_type, num_blocks), nullptr, nullptr, nullptr };
+    }
+    llama_kvarn_geometry geo = {};
+    GGML_ASSERT(llama_kvarn_geometry_for(head_dim, geo));
+    const uint32_t record_heads = n_heads_kv * geo.head_slices;
+    // KVarN reserves physical group zero for the unquantized sink.
+    const int64_t record_groups = int64_t(num_blocks) + 1;
+    const int64_t stage_tokens = int64_t(kvarn_stage_groups) * KVAR_N_GROUP;
+    return {
+        ggml_new_tensor_3d(ctx, GGML_TYPE_I8, llama_kvarn_make_record_layout(geo.record_dim, 4, false).record_bytes,
+                record_heads, record_groups),
+        ggml_new_tensor_3d(ctx, GGML_TYPE_I8, llama_kvarn_make_record_layout(geo.record_dim, 4, true).record_bytes,
+                record_heads, record_groups),
+        ggml_new_tensor_3d(ctx, GGML_TYPE_F16, geo.record_dim, record_heads, stage_tokens),
+        ggml_new_tensor_3d(ctx, GGML_TYPE_F16, geo.record_dim, record_heads, stage_tokens),
+    };
+}
+
 bool llama_kv_cache_paged::reset_layer_storage(layer_storage & storage,
                                                ggml_backend_t  target_backend,
                                                uint32_t        num_blocks,
@@ -231,81 +280,67 @@ bool llama_kv_cache_paged::reset_layer_storage(layer_storage & storage,
         return false;
     }
 
-    struct ggml_tensor * new_tensor = create_layer_tensor(new_ctx.get(), kv_type, num_blocks);
-    if (!new_tensor) {
-        return false;
-    }
-
+    auto new_tensors = create_layer_tensors(new_ctx.get(), num_blocks);
     ggml_backend_buffer_ptr new_buf;
-    std::vector<uint8_t> staging;
-    size_t copy_bytes = 0;
-
-    if (storage.tensor != nullptr && target_backend == storage.backend) {
-        copy_bytes = std::min(bytes_to_copy, ggml_nbytes(storage.tensor));
-        staging.resize(copy_bytes);
-        if (copy_bytes > 0) {
-            ggml_backend_synchronize(storage.backend);
-            ggml_backend_tensor_get(storage.tensor, staging.data(), 0, copy_bytes);
+    std::array<std::vector<uint8_t>, 4> saved;
+    auto save_storage = [&]() {
+        if (!storage.tensors[0] || bytes_to_copy == 0) {
+            return;
         }
-
+        ggml_backend_synchronize(storage.backend);
+        for (size_t i = 0; i < saved.size() && storage.tensors[i]; ++i) {
+            auto * tensor = storage.tensors[i];
+            const size_t copy = !uses_kvarn() ? bytes_to_copy :
+                i < 2 ? (bytes_to_copy / block_bytes + 1) * tensor->nb[2] : ggml_nbytes(tensor);
+            saved[i].resize(std::min({copy, ggml_nbytes(tensor), ggml_nbytes(new_tensors[i])}));
+            ggml_backend_tensor_get(tensor, saved[i].data(), 0, saved[i].size());
+        }
+    };
+    const bool replacing_in_place = storage.tensors[0] != nullptr && target_backend == old_backend;
+    if (replacing_in_place) {
+        save_storage();
         // Avoid a transient double allocation: under WDDM it can evict otherwise fitting
         // CUDA buffers to system memory and leave decode permanently bandwidth-bound.
-        storage.tensor = nullptr;
+        storage.tensors = {};
         storage.buf.reset();
         storage.ctx.reset();
-        new_buf.reset(ggml_backend_alloc_ctx_tensors(new_ctx.get(), target_backend));
-
-        if (!new_buf) {
-            new_ctx.reset(ggml_init(params));
-            new_tensor = new_ctx ? create_layer_tensor(new_ctx.get(), kv_type, old_capacity) : nullptr;
-            new_buf.reset(new_tensor ? ggml_backend_alloc_ctx_tensors(new_ctx.get(), old_backend) : nullptr);
-            GGML_ASSERT(new_buf && "failed to restore paged KV after in-place growth failure");
-            ggml_backend_buffer_clear(new_buf.get(), 0);
-            if (copy_bytes > 0) {
-                ggml_backend_tensor_set(new_tensor, staging.data(), 0, copy_bytes);
-            }
-            storage.ctx      = std::move(new_ctx);
-            storage.buf      = std::move(new_buf);
-            storage.backend  = old_backend;
-            storage.tensor   = new_tensor;
-            storage.capacity = old_capacity;
-            ++storage_generation;
+    }
+    new_buf.reset(ggml_backend_alloc_ctx_tensors(new_ctx.get(), target_backend));
+    const bool allocated = bool(new_buf);
+    if (!new_buf) {
+        if (!replacing_in_place) {
             return false;
         }
-    } else {
-        new_buf.reset(ggml_backend_alloc_ctx_tensors(new_ctx.get(), target_backend));
-    }
-    if (!new_buf) {
-        return false;
+        new_ctx.reset(ggml_init(params));
+        GGML_ASSERT(new_ctx);
+        new_tensors = create_layer_tensors(new_ctx.get(), old_capacity);
+        new_buf.reset(ggml_backend_alloc_ctx_tensors(new_ctx.get(), old_backend));
+        GGML_ASSERT(new_buf && "failed to restore paged KV after in-place growth failure");
+        num_blocks = old_capacity;
     }
 
     ggml_backend_buffer_clear(new_buf.get(), 0);
-
-    if (storage.tensor != nullptr && bytes_to_copy > 0) {
-        copy_bytes = std::min({ bytes_to_copy, ggml_nbytes(storage.tensor), ggml_nbytes(new_tensor) });
-        if (copy_bytes > 0) {
-            ggml_backend_synchronize(storage.backend);
-            ggml_backend_synchronize(target_backend);
-            staging.resize(copy_bytes);
-            ggml_backend_tensor_get(storage.tensor, staging.data(), 0, copy_bytes);
-        }
+    if (!replacing_in_place) {
+        save_storage();
     }
-    if (copy_bytes > 0) {
-        ggml_backend_tensor_set(new_tensor, staging.data(), 0, copy_bytes);
+    for (size_t i = 0; i < saved.size(); ++i) {
+        if (!saved[i].empty()) {
+            ggml_backend_tensor_set(new_tensors[i], saved[i].data(), 0, saved[i].size());
+        }
     }
 
     storage.ctx      = std::move(new_ctx);
     storage.buf      = std::move(new_buf);
     storage.backend  = target_backend;
-    storage.tensor   = new_tensor;
+    storage.tensors  = new_tensors;
     storage.capacity = num_blocks;
     ++storage_generation;
-    if (old_backend != nullptr) {
+    if (allocated && old_backend != nullptr) {
         LLAMA_LOG_INFO("%s: paged KV moved %s:%u -> %s:%u blocks\n", __func__,
             ggml_backend_dev_name(ggml_backend_get_device(old_backend)), old_capacity,
             ggml_backend_dev_name(ggml_backend_get_device(target_backend)), num_blocks);
     }
-    return true;
+    return allocated;
 }
 
 bool llama_kv_cache_paged::ensure_physical_capacity(uint32_t required_blocks, bool rebalance) {
@@ -469,6 +504,9 @@ bool llama_kv_cache_paged::prepare_batch(const llama_batch & batch) {
         }
 
         const llama_seq_id seq_id = batch.seq_id[i][0];
+        if (uses_kvarn() && (seq_id < 0 || uint32_t(seq_id) >= n_seq_max)) {
+            return false;
+        }
         auto [it, inserted] = sequences.try_emplace(seq_id);
         auto & sequence = it->second;
         if (inserted) {
@@ -713,7 +751,7 @@ void llama_kv_cache_paged::snapkv_update_capture(const llama_ubatch & ubatch) {
                             snapkv_score_slots_host.size() * sizeof(int32_t));
 }
 
-bool llama_kv_cache_paged::build_batch_info(const llama_ubatch & ubatch, llama_paged_batch_info & info) const {
+bool llama_kv_cache_paged::build_batch_info(const llama_ubatch & ubatch, llama_paged_batch_info & info) {
     if (ubatch.n_tokens == 0 || ubatch.n_seqs_unq == 0 || ubatch.n_pos < 1) {
         return false;
     }
@@ -781,6 +819,18 @@ bool llama_kv_cache_paged::build_batch_info(const llama_ubatch & ubatch, llama_p
     info.context_lens     = regular_context_lens.data();
     info.batch_offsets     = regular_batch_offsets.data();
     info.batch_lens        = regular_batch_lens.data();
+    if (uses_kvarn()) {
+        // A failed graph may already have overwritten a recycled stage slot.
+        // Mark its former owner unusable before writing, and commit the new
+        // owner only after the micro-batch succeeds.
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const int32_t page = ubatch.pos[i] / block_size;
+            auto & staged = kvarn_stage_pages[kvarn_stage_slot(ubatch.seq_id[i][0], page)];
+            if (staged != page) {
+                staged = -1;
+            }
+        }
+    }
     return true;
 }
 
@@ -796,6 +846,10 @@ void llama_kv_cache_paged::commit_batch(const llama_ubatch & ubatch) {
         auto & range = sequence_positions[ubatch.seq_id[i][0]];
         range.min = range.min < 0 ? ubatch.pos[i] : std::min(range.min, ubatch.pos[i]);
         range.max = std::max(range.max, ubatch.pos[i]);
+        if (uses_kvarn()) {
+            const uint32_t page = ubatch.pos[i] / block_size;
+            kvarn_stage_pages[kvarn_stage_slot(ubatch.seq_id[i][0], page)] = page;
+        }
     }
 }
 
@@ -850,7 +904,7 @@ void llama_kv_cache_paged::do_block_copy(const llama_block_ids & src_ids,
 
     for (uint32_t il = 0; il < attn_layer_ids.size(); ++il) {
         const int32_t layer_id = attn_layer_ids[il];
-        struct ggml_tensor * gpu_main = kv_gpu_layers[layer_id].tensor;
+        struct ggml_tensor * gpu_main = kv_gpu_layers[layer_id].tensors[0];
         struct ggml_tensor * cpu_main = get_cpu_tensor(layer_id);
         struct ggml_tensor * src_main = to_gpu ? cpu_main : gpu_main;
         struct ggml_tensor * dst_main = to_gpu ? gpu_main : cpu_main;
@@ -1507,8 +1561,32 @@ llama_memory_context_ptr llama_kv_cache_paged::init_update(llama_context * /*lct
 
 struct ggml_tensor * llama_kv_cache_paged::get_kv_tensor(int layer_idx) const {
     GGML_ASSERT(layer_idx >= 0 && layer_idx < (int32_t) kv_gpu_layers.size());
-    GGML_ASSERT(kv_gpu_layers[layer_idx].tensor != nullptr && "layer not in paged KV cache");
-    return kv_gpu_layers[layer_idx].tensor;
+    GGML_ASSERT(kv_gpu_layers[layer_idx].tensors[0] != nullptr && "layer not in paged KV cache");
+    return kv_gpu_layers[layer_idx].tensors[0];
+}
+
+uint32_t llama_kv_cache_paged::kvarn_stage_slot(llama_seq_id seq_id, uint32_t logical_page) const {
+    const uint32_t base = uint32_t(seq_id) * kvarn_stage_per_seq;
+    return logical_page == 0 ? base : base + 1 + (logical_page - 1) % (kvarn_stage_per_seq - 1);
+}
+
+ggml_tensor * llama_kv_cache_paged::kvarn_view(ggml_context * ctx, int32_t il, bool value,
+        ggml_tensor * current, ggml_tensor * write, ggml_tensor * read) const {
+    const auto & tensors = kv_gpu_layers.at(il).tensors;
+    auto * records = tensors[value ? 1 : 0];
+    auto * stage   = tensors[value ? 3 : 2];
+    const int32_t slices = llama_kvarn_head_slices(head_dim);
+    current = ggml_is_contiguous(current)
+        ? ggml_reshape_3d(ctx, current, stage->ne[0], stage->ne[1], current->ne[2])
+        : ggml_cont_3d(ctx, current, stage->ne[0], stage->ne[1], current->ne[2]);
+    auto * stored = ggml_kvarn_store(ctx, current, write, stage, records, 4,
+            kvarn_sinkhorn_iters, value, kvarn_stage_groups);
+    stored->op_params[5] = slices;
+    stored->op_params[9] = 1; // seal the record as soon as the last row is written
+    auto * view = ggml_kvarn_view(ctx, records, stored, read, read->ne[0],
+            0, 1, 4, value, kvarn_stage_groups);
+    view->op_params[10] = 1; // explicit physical indices, including the staged rows
+    return ggml_reshape_3d(ctx, view, head_dim, n_heads_kv, read->ne[0]);
 }
 
 void llama_kv_cache_paged::clear(bool /*data*/) {
@@ -1536,15 +1614,50 @@ void llama_kv_cache_paged::clear(bool /*data*/) {
     }
     regular_groups.clear();
     sequence_positions.clear();
+    std::fill(kvarn_stage_pages.begin(), kvarn_stage_pages.end(), -1);
     snapkv_sequences.clear();
     snapkv_score_slots.clear();
     maybe_restore_initial_storage();
 }
 
-bool llama_kv_cache_paged::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos /*p1*/) {
+bool llama_kv_cache_paged::can_remove(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    if (!uses_kvarn()) {
+        return true;
+    }
+    if (seq_id < 0) {
+        return p0 <= 0 && p1 < 0;
+    }
+    const llama_pos last = seq_pos_max(seq_id);
+    if (p0 > last) {
+        return true;
+    }
+    if (p1 >= 0 && p1 <= last) {
+        return false;
+    }
+    if (p0 <= 0 || uint32_t(p0) % block_size == 0) {
+        return true;
+    }
+    const uint32_t page = uint32_t(p0) / block_size;
+    return kvarn_stage_pages[kvarn_stage_slot(seq_id, page)] == int32_t(page);
+}
+
+bool llama_kv_cache_paged::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (!can_remove(seq_id, p0, p1)) {
+        return false;
+    }
+    if (uses_kvarn() && seq_id < 0) {
+        clear(false);
+        return true;
+    }
     auto it = regular_groups.find(seq_id);
     if (it != regular_groups.end()) {
         auto & group = it->second;
+        if (uses_kvarn()) {
+            const int32_t keep_pages = p0 <= 0 ? 0 : (int32_t)((int64_t(p0) + block_size - 1) / block_size);
+            auto first = kvarn_stage_pages.begin() + kvarn_stage_slot(seq_id, 0);
+            std::replace_if(first, first + kvarn_stage_per_seq,
+                    [keep_pages](int32_t page) { return page >= keep_pages; }, -1);
+        }
         if (p0 <= 0) {
             if (!group.block_table.empty()) {
                 free_blocks(group);
@@ -1603,8 +1716,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_paged::memory_breakd
     std::map<ggml_backend_buffer_type_t, size_t> breakdown;
 
     for (const auto & storage : kv_gpu_layers) {
-        if (storage.tensor != nullptr) {
-            breakdown[ggml_backend_buffer_get_type(storage.tensor->buffer)] += ggml_nbytes(storage.tensor);
+        for (const auto * tensor : storage.tensors) {
+            if (tensor != nullptr) {
+                breakdown[ggml_backend_buffer_get_type(tensor->buffer)] += ggml_nbytes(tensor);
+            }
         }
     }
     for (const auto * kv_cpu : kv_cpu_layers) {
@@ -1680,6 +1795,64 @@ struct ggml_tensor * llama_kv_cache_paged_context::get_k(int layer_idx) const {
 struct ggml_tensor * llama_kv_cache_paged_context::get_v(int layer_idx) const {
     GGML_ASSERT(manager && "manager has not been initialized.");
     return manager->get_kv_tensor(layer_idx);
+}
+
+int32_t llama_kv_cache_paged_context::get_kvarn_n_kv() const {
+    if (!paged_context_lens) {
+        return max_blocks * KVAR_N_GROUP; // reserve against the full physical pool
+    }
+    const int32_t count = std::accumulate(owned_context_lens.begin(), owned_context_lens.end(), 0);
+    return GGML_PAD(count, KVAR_N_GROUP);
+}
+
+void llama_kv_cache_paged_context::set_kvarn_inputs(const llama_ubatch & ubatch, ggml_tensor * write,
+        ggml_tensor * read, ggml_tensor * mask) const {
+    GGML_ASSERT(write->ne[0] == ubatch.n_tokens && read->ne[0] == mask->ne[0]);
+    const int64_t n_kv = read->ne[0];
+    const ggml_fp16_t masked = ggml_fp32_to_fp16(-INFINITY);
+    std::vector<int64_t> writes(ubatch.n_tokens);
+    std::vector<int64_t> reads(n_kv, -1);
+    std::vector<ggml_fp16_t> masks(n_kv * ubatch.n_tokens, masked);
+    std::vector<int32_t> offsets(batch_size);
+
+    int32_t offset = 0;
+    for (int32_t s = 0; s < batch_size; ++s) {
+        const llama_seq_id seq_id = ubatch.seq_id_unq[s];
+        const int32_t len = paged_context_lens[s];
+        offsets[s] = offset;
+        for (int32_t pos = 0; pos < len; ++pos) {
+            const int32_t page = pos / KVAR_N_GROUP;
+            const int32_t in_page = pos % KVAR_N_GROUP;
+            const int32_t block = paged_block_table[s * max_blocks + page];
+            GGML_ASSERT(block >= 0);
+            const uint32_t cell = (uint32_t(block) + 1) * KVAR_N_GROUP + in_page;
+            const bool staged = page == 0 || page == len / KVAR_N_GROUP;
+            reads[offset++] = staged
+                ? llama_kvarn_encode_stage_cell(cell, manager->kvarn_stage_slot(seq_id, page))
+                : int64_t(cell);
+        }
+    }
+
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch.seq_id[i][0];
+        const uint32_t page = ubatch.pos[i] / KVAR_N_GROUP;
+        const uint32_t slot = manager->kvarn_stage_slot(seq_id, page);
+        GGML_ASSERT(paged_write_slots[i] >= 0);
+        const uint32_t cell = page == 0
+            ? uint32_t(ubatch.pos[i]) // special sink group is never sealed
+            : uint32_t(paged_write_slots[i]) + KVAR_N_GROUP;
+        writes[i] = llama_kvarn_encode_store_cell(cell, slot);
+        const int32_t s = ubatch.seq_idx[seq_id];
+        std::fill_n(masks.data() + i * n_kv + offsets[s], ubatch.pos[i] + 1, ggml_fp32_to_fp16(0.0f));
+    }
+    ggml_backend_tensor_set(write, writes.data(), 0, ggml_nbytes(write));
+    ggml_backend_tensor_set(read, reads.data(), 0, ggml_nbytes(read));
+    ggml_backend_tensor_set(mask, masks.data(), 0, ggml_nbytes(mask));
+}
+
+ggml_tensor * llama_kv_cache_paged_context::kvarn_view(ggml_context * ctx, int32_t il, bool value,
+        ggml_tensor * current, ggml_tensor * write, ggml_tensor * read) const {
+    return manager->kvarn_view(ctx, il, value, current, write, read);
 }
 
 int32_t llama_kv_cache_paged_context::get_n_tokens() const {

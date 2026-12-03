@@ -968,7 +968,7 @@ llama_context::llama_context(
         }
     }
 
-    if (params.kvarn.type != LLAMA_KVARN_TYPE_DISABLED && !tail_request_resolved) {
+    if (!params.kv_paged && params.kvarn.type != LLAMA_KVARN_TYPE_DISABLED && !tail_request_resolved) {
         const uint32_t full_window = cparams.n_ctx;
         const uint32_t swa_window = std::min(cparams.n_ctx,
                 hparams.n_swa > 0 ? hparams.n_swa : cparams.n_ctx);
@@ -995,7 +995,7 @@ llama_context::llama_context(
     // Numeric --kv-tail-tokens=0 retains its ordinary intrinsic-128 semantics.
     // Owned Qwen MTP contexts keep their independent, ordinary cache policy.
     const char * experimental_tail = getenv("LLAMA_KVARN_EXPERIMENTAL_TARGET_TAIL");
-    if (experimental_tail && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+    if (experimental_tail && !params.kv_paged && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
         if ((strcmp(experimental_tail, "0") != 0 && strcmp(experimental_tail, "128") != 0) ||
                 params.kvarn.type == LLAMA_KVARN_TYPE_DISABLED || model.arch != LLM_ARCH_QWEN35 ||
                 hparams.n_swa > 0) {
@@ -9418,6 +9418,42 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
+    const bool paged_kvarn = params.kv_paged && params.kvarn.type != LLAMA_KVARN_TYPE_DISABLED;
+    if (paged_kvarn) {
+        const auto & hparams = model->hparams;
+        if (params.kvarn.type != LLAMA_KVARN_K4V4_G128 || params.block_size != KVAR_N_GROUP) {
+            LLAMA_LOG_ERROR("%s: paged KVarN requires kvarn4 for K and V and a 128-token block size\n", __func__);
+            return nullptr;
+        }
+        if ((model->arch != LLM_ARCH_QWEN35 && model->arch != LLM_ARCH_QWEN35MOE) ||
+                params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || hparams.is_swa_any() ||
+                !hparams.causal_attn || params.attention_type == LLAMA_ATTENTION_TYPE_NON_CAUSAL ||
+                params.kv_unified || params.n_cpu_blocks != 1 || params.snapkv_enabled ||
+                params.kv_position_split_p || (params.remote_attn_host && params.remote_attn_host[0]) ||
+                params.kv_tail_tokens || params.kv_tail_config || params.kv_tail_request || !params.offload_kqv ||
+                params.n_gpu_blocks == 0 || params.n_gpu_blocks >= INT32_MAX / KVAR_N_GROUP) {
+            LLAMA_LOG_ERROR("%s: paged KVarN4 requires a causal Qwen3.5 target, KV offload, a non-unified pool "
+                            "and no SnapKV, exact KV tail, host swap or remote attention\n", __func__);
+            return nullptr;
+        }
+        const uint32_t head_dim = hparams.n_embd_head_v();
+        const uint32_t heads = hparams.n_head_kv();
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (!hparams.has_kv(il) || hparams.is_recr(il)) {
+                continue;
+            }
+            auto * dev = model->dev_layer(il);
+            if (hparams.n_embd_head_k(il) != head_dim || hparams.n_embd_head_v(il) != head_dim ||
+                    hparams.n_head_kv(il) != heads ||
+                    (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+                     std::strncmp(ggml_backend_dev_name(dev), "CUDA", 4) != 0)) {
+                LLAMA_LOG_ERROR("%s: paged KVarN4 requires uniform K/V head geometry on CPU or CUDA (layer %u)\n",
+                        __func__, il);
+                return nullptr;
+            }
+        }
+    }
+
     if (params.kvarn.type != LLAMA_KVARN_TYPE_DISABLED) {
 const llama_kvarn_context_route route = llama_kvarn_context_route_for({
             params.ctx_type,
@@ -9500,7 +9536,7 @@ const llama_kvarn_context_route route = llama_kvarn_context_route_for({
             };
 
             if (const char * reason = llama_kvarn_validate_runtime(params.kvarn, requirements)) {
-                if (params.kvarn.fail_if_unsupported) {
+                if (paged_kvarn || params.kvarn.fail_if_unsupported) {
                     LLAMA_LOG_ERROR("%s: cannot enable %s: %s\n",
                             __func__, llama_kvarn_type_name(params.kvarn.type), reason);
                     return nullptr;
@@ -9591,13 +9627,14 @@ const char * context_label = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP
         }
     }
 
-    if (params.kv_paged && params.type_k != params.type_v) {
+    if (params.kv_paged && !paged_kvarn && params.type_k != params.type_v) {
         LLAMA_LOG_ERROR("%s: paged KV cache requires the same K (%s) and V (%s) cache type\n",
                         __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
         return nullptr;
     }
 
-    if (params.kv_paged && params.type_k != GGML_TYPE_F16 && params.type_k != GGML_TYPE_Q4_0 && params.type_k != GGML_TYPE_Q8_0) {
+    if (params.kv_paged && !paged_kvarn &&
+            params.type_k != GGML_TYPE_F16 && params.type_k != GGML_TYPE_Q4_0 && params.type_k != GGML_TYPE_Q8_0) {
         LLAMA_LOG_ERROR("%s: paged KV cache supports only F16, Q4_0, and Q8_0 (got %s)\n",
                         __func__, ggml_type_name(params.type_k));
         return nullptr;

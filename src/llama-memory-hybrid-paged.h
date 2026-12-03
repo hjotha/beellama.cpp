@@ -48,7 +48,8 @@ public:
                      bool   dynamic_spill,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+    const llama_kvarn_params * kvarn = nullptr);
 
     ~llama_memory_hybrid_paged() = default;
 

@@ -1709,6 +1709,14 @@ static void common_params_kvarn_normalize(common_params & params) {
         return;
     }
 
+    if (params.kv_paged && (params.kvarn.type != LLAMA_KVARN_K4V4_G128 ||
+                            params.block_size != params.kvarn.group)) {
+        throw std::invalid_argument("paged KVarN requires kvarn4 for K and V and --kv-block-size 128");
+    }
+    if (params.kv_paged && params.kv_tail_tokens != "0" && params.kv_tail_tokens != "none") {
+        throw std::invalid_argument("paged KVarN4 uses page staging and does not support --kv-tail-tokens");
+    }
+
     if ((swa_key_bits == 0) != (swa_value_bits == 0)) {
         throw std::invalid_argument("KVarN SWA cache overrides require both --cache-type-k-swa and --cache-type-v-swa");
     }

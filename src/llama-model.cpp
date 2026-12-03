@@ -4040,7 +4040,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* backend_cpu       */ backend_cpu,
                             /* dynamic_spill     */ cparams.kv_paged_dynamic,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* kvarn             */ &params.kvarn);
                         if (cparams.snapkv_enabled) {
                             auto * hybrid = static_cast<llama_memory_hybrid_paged *>(res);
                             auto * paged_cache = hybrid->get_mem_attn();

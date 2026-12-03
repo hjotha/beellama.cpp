@@ -35,6 +35,11 @@ LLAMA_API struct llama_paged_scheduler * llama_paged_scheduler_init(struct llama
         return nullptr;
     }
 
+    if (paged_kv->uses_kvarn()) {
+        LLAMA_LOG_ERROR("%s: paged KVarN4 requires the context-managed page tables\n", __func__);
+        return nullptr;
+    }
+
     // Extract params
     const uint32_t n_ctx    = ctx->n_ctx();
     const uint32_t block_sz = ctx->block_size();

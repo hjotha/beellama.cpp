@@ -2138,9 +2138,18 @@ static void common_fit_paged_kv_blocks(common_params& params, llama_model * mode
     const uint32_t n_mtp_layers = spec_mtp ? model->hparams.n_layer_nextn : 0;
     const uint32_t head_dim   = model->hparams.n_embd_head_v_full;
     const uint32_t block_size = params.block_size;
+    const bool paged_kvarn = params.kvarn.type == LLAMA_KVARN_K4V4_G128;
 
-    const size_t bytes_per_row   = ggml_row_size(params.cache_type_k, head_dim);
-    const size_t bytes_per_block = (size_t) 2 * bytes_per_row * n_heads_kv * block_size * (n_layers + n_mtp_layers);
+    const size_t standard_layer_block = 2 * ggml_row_size(params.cache_type_k, head_dim) * n_heads_kv * block_size;
+    size_t bytes_per_block = standard_layer_block * (n_layers + n_mtp_layers);
+    if (paged_kvarn) {
+        bytes_per_block = llama_kv_cache_paged::kvarn_block_bytes(head_dim, n_heads_kv) * n_layers;
+        if (n_mtp_layers > 0) {
+            const auto & draft = params.speculative.draft;
+            bytes_per_block += (ggml_row_size(draft.cache_type_k, head_dim) +
+                                ggml_row_size(draft.cache_type_v, head_dim)) * n_heads_kv * block_size * n_mtp_layers;
+        }
+    }
 
     // The base margin already covers one sequence. Hybrid models allocate an
     // R/S state per additional GPU sequence before the paged KV pool exists.
@@ -2158,7 +2167,7 @@ static void common_fit_paged_kv_blocks(common_params& params, llama_model * mode
         }
     }
 
-    if (n_layers == 0 || bytes_per_row == 0) {
+    if (n_layers == 0 || bytes_per_block == 0) {
         LOG_ERR("%s: model has no paged-attention layers or an invalid KV type (%s).\n",
                 __func__, ggml_type_name(params.cache_type_k));
         return;
@@ -2197,7 +2206,7 @@ static void common_fit_paged_kv_blocks(common_params& params, llama_model * mode
         const uint32_t probe_ctx = probe_ctx_per_seq * n_seq;
         const uint32_t probe_blocks = std::max<uint32_t>(1,
             (probe_ctx + params.block_size - 1) / params.block_size);
-        const uint32_t probe_cpu_blocks = params.kv_paged_prealloc_max
+        const uint32_t probe_cpu_blocks = params.kv_paged_prealloc_max || paged_kvarn
             ? 1
             : std::max<uint32_t>(1, (uint32_t) std::ceil(probe_blocks * params.cpu_to_gpu_blocks_ratio));
         const size_t probe_kv_bytes = (size_t) bytes_per_block * probe_blocks;
@@ -2227,7 +2236,8 @@ static void common_fit_paged_kv_blocks(common_params& params, llama_model * mode
     const uint32_t n_cpu_blocks = (uint32_t)(n_gpu_blocks * params.cpu_to_gpu_blocks_ratio);
 
     LOG_INF("%s: free_vram=%0.1f MiB, device=%s, type=%s, head_dim=%u, attention_layers=%u, mtp_layers=%u, extra_recurrent_vram=%0.1f MiB, extra_speculative_vram=%0.1f MiB, bytes_per_block=%zu, n_gpu_blocks=%u, n_cpu_blocks=%u, compute_overhead=%0.1f MiB, batch=%u, ubatch=%u\n",
-            __func__, free_vram / 1024.0f / 1024.0f, ggml_backend_dev_name(dev), ggml_type_name(params.cache_type_k), head_dim, n_layers,
+            __func__, free_vram / 1024.0f / 1024.0f, ggml_backend_dev_name(dev),
+            paged_kvarn ? llama_kvarn_type_name(params.kvarn.type) : ggml_type_name(params.cache_type_k), head_dim, n_layers,
             n_mtp_layers, extra_recurrent_vram / 1024.0f / 1024.0f, extra_speculative_vram / 1024.0f / 1024.0f,
             bytes_per_block, n_gpu_blocks, n_cpu_blocks, compute_overhead / 1024.0f / 1024.0f,
             params.n_batch, params.n_ubatch);
@@ -2271,7 +2281,7 @@ static void common_fit_paged_kv_blocks(common_params& params, llama_model * mode
     } else {
         params.n_gpu_blocks = n_gpu_blocks;
     }
-    if (!params.kv_paged_prealloc_max) {
+    if (!params.kv_paged_prealloc_max && !paged_kvarn) {
         params.n_cpu_blocks = n_cpu_blocks;
     }
 }
@@ -2426,8 +2436,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     } stream_guard { params.model.path };
 
     auto mparams = common_model_params_to_llama(params);
-    const bool bee_tail_request = params.kvarn.type != LLAMA_KVARN_TYPE_DISABLED ||
-            params.kv_tail_tokens != "0";
+    const bool paged_kvarn = params.kv_paged && params.kvarn.type == LLAMA_KVARN_K4V4_G128;
+    const bool bee_tail_request = (!params.kv_paged && params.kvarn.type != LLAMA_KVARN_TYPE_DISABLED) ||
+            (params.kv_tail_tokens != "0" && !(paged_kvarn && params.kv_tail_tokens == "none"));
     std::unique_ptr<llama_kv_tail_request, decltype(&llama_kv_tail_request_free)> tail_request(
             bee_tail_request ? llama_kv_tail_request_init(
                     params.kv_tail_tokens.c_str(), params.kv_tail_type) : nullptr,

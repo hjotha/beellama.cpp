@@ -1295,6 +1295,11 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
 void llm_graph_input_attn_kv_paged::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(ubatch != nullptr);
 
+    if (kvarn_write) {
+        mctx->set_kvarn_inputs(*ubatch, kvarn_write, kvarn_read, kvarn_mask);
+        return;
+    }
+
     if (paged_write_slots) {
         ggml_backend_tensor_set(paged_write_slots, mctx->get_write_slots(), 0, ggml_nbytes(paged_write_slots));
         last_n_tokens = paged_write_slots->ne[0];
@@ -1365,51 +1370,34 @@ void llm_graph_input_attn_kv_paged::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_attn_kv_paged::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_kv_cache_paged_context *>(params.mctx);
-    this->mctx = mctx;
+    return can_reuse_for(static_cast<const llama_kv_cache_paged_context *>(params.mctx), params.ubatch);
+}
 
-    return storage_generation == mctx->get_storage_generation() &&
-           paged_write_slots->ne[0] == (int64_t) params.ubatch.n_tokens &&
+bool llm_graph_input_attn_kv_paged::can_reuse_for(
+        const llama_kv_cache_paged_context * next, const llama_ubatch & ubatch) {
+    mctx = next;
+    if (storage_generation != mctx->get_storage_generation()) {
+        return false;
+    }
+    if (kvarn_write) {
+        return kvarn_write->ne[0] == ubatch.n_tokens && kvarn_read->ne[0] == mctx->get_kvarn_n_kv();
+    }
+    return paged_write_slots->ne[0] == ubatch.n_tokens &&
            paged_block_table->ne[0] == mctx->get_max_blocks() &&
            paged_block_table->ne[1] == mctx->get_batch_size();
 }
 
 void llm_graph_input_mem_hybrid_paged::set_input(const llama_ubatch * ubatch) {
     inp_attn->set_input(ubatch);
-
-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-
-    if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
-
-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
-        for (uint32_t i = 0; i < n_rs; ++i) {
-            data[i] = mctx->get_recr()->s_copy(i);
-        }
-    }
+    inp_rs->set_input_rs(mctx->get_recr(), ubatch);
 }
 
 bool llm_graph_input_mem_hybrid_paged::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_hybrid_paged_context *>(params.mctx);
     this->mctx = mctx;
 
-    auto * paged = get_attn();
-    const auto * attn = mctx->get_attn();
-    paged->mctx = attn;
-
-    bool res = paged->storage_generation == attn->get_storage_generation();
-    res &= paged->paged_write_slots->ne[0] == (int64_t) params.ubatch.n_tokens;
-    res &= paged->paged_block_table->ne[0] == attn->get_max_blocks();
-    res &= paged->paged_block_table->ne[1] == attn->get_batch_size();
-
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-    res &= inp_rs->s_copy_main->ne[0]  == params.ubatch.n_seqs;
-    res &= inp_rs->s_copy_extra->ne[0] == mctx->get_recr()->get_n_rs() - params.ubatch.n_seqs;
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-
-    return res;
+    return get_attn()->can_reuse_for(mctx->get_attn(), params.ubatch) &&
+            inp_rs->can_reuse_rs(mctx->get_recr(), params);
 }
 
 void llm_graph_input_attn_k::set_input(const llama_ubatch * ubatch) {
@@ -4594,7 +4582,7 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * k_cur,
         ggml_tensor * v_cur,
         ggml_tensor * /*kq_b*/,
-        ggml_tensor * /*sinks*/,
+        ggml_tensor * sinks,
         ggml_tensor * /*v_mla*/,
             float     kq_scale,
             int       il) const {
@@ -4602,34 +4590,40 @@ ggml_tensor * llm_graph_context::build_attn(
     auto * paged_mctx = inp->mctx;
     GGML_ASSERT(paged_mctx && "llama_kv_cache_paged_context is nullptr.");
 
-    const int32_t max_blocks = paged_mctx->get_max_blocks();
-    const int32_t * context_lens = paged_mctx->get_context_lens();
-    int32_t active_context = max_blocks * cparams.block_size;
-    if (context_lens) {
-        active_context = 0;
-        for (int32_t i = 0; i < paged_mctx->get_batch_size(); ++i) {
-            active_context = std::max(active_context, context_lens[i]);
+    ggml_tensor * cur;
+    if (inp->kvarn_write) {
+        auto * k = paged_mctx->kvarn_view(ctx0, il, false, k_cur, inp->kvarn_write, inp->kvarn_read);
+        auto * v = paged_mctx->kvarn_view(ctx0, il, true, v_cur, inp->kvarn_write, inp->kvarn_read);
+        auto * q = ggml_kvarn_wht_aux(ctx0, q_cur, q_cur->ne[0]);
+        cur = build_attn_mha(q, k, v, nullptr, inp->kvarn_mask, sinks, nullptr, 0, kq_scale, il);
+        llm_flash_attn_ext_set_kvarn_domain(cur, GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ROTATED);
+        cur = ggml_kvarn_wht_aux(ctx0, cur, v_cur->ne[0]);
+        cb(cur, "kqv_out", il);
+    } else {
+        const int32_t max_blocks = paged_mctx->get_max_blocks();
+        const int32_t * context_lens = paged_mctx->get_context_lens();
+        int32_t active_context = max_blocks * cparams.block_size;
+        if (context_lens) {
+            active_context = 0;
+            for (int32_t i = 0; i < paged_mctx->get_batch_size(); ++i) {
+                active_context = std::max(active_context, context_lens[i]);
+            }
         }
+        cur = build_attn_mha_paged(
+            q_cur, k_cur, v_cur, paged_mctx->get_k(il), paged_mctx->get_v(il),
+            inp->paged_block_table,
+            inp->paged_write_slots,
+            inp->paged_context_lens,
+            inp->paged_batch_offsets,
+            inp->paged_batch_lens,
+            kq_scale, cparams.block_size, max_blocks, active_context, paged_mctx->get_snapkv_streaming(),
+            paged_mctx->get_snapkv_scores(), paged_mctx->get_snapkv_token_scores(),
+            paged_mctx->get_snapkv_capture_from(), paged_mctx->get_snapkv_score_slots());
+        inp->paged_attn_nodes.push_back(cur);
+        cb(cur, "kqv_out", il);
+        // Flatten the attention heads for the output projection.
+        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], n_tokens);
     }
-    ggml_tensor * k_physical = paged_mctx->get_k(il); // interleaved KV
-    ggml_tensor * v_physical = paged_mctx->get_v(il); // interleaved KV
-
-    ggml_tensor * cur = build_attn_mha_paged(
-        q_cur, k_cur, v_cur, k_physical, v_physical,
-        inp->paged_block_table,
-        inp->paged_write_slots,
-        inp->paged_context_lens,
-        inp->paged_batch_offsets,
-        inp->paged_batch_lens,
-        kq_scale, cparams.block_size, max_blocks, active_context, paged_mctx->get_snapkv_streaming(),
-        paged_mctx->get_snapkv_scores(), paged_mctx->get_snapkv_token_scores(),
-        paged_mctx->get_snapkv_capture_from(), paged_mctx->get_snapkv_score_slots());
-    inp->paged_attn_nodes.push_back(cur);
-    cb(cur, "kqv_out", il);
-
-    // Reshape to [n_embd_head * n_head, n_tokens] (just a view)
-    // note: for some archs (e.g. QWEN35) n_head * n_embd_head != n_embd
-    cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], n_tokens);
 
     if (wo) {
         cur = build_lora_mm(wo, cur, wo_s);
@@ -4650,7 +4644,8 @@ static std::unique_ptr<llm_graph_input_attn_kv_paged> build_attn_inp_kv_paged_im
            ggml_context * ctx0,
     const llama_cparams & cparams,
     const llama_hparams & hparams,
-    const llama_kv_cache_paged_context * mctx_paged);
+    const llama_kv_cache_paged_context * mctx_paged,
+                 uint32_t query_tokens);
 
 static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
            ggml_context * ctx0,
@@ -4761,12 +4756,12 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
 
 llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     if (auto * mctx_paged = dynamic_cast<const llama_kv_cache_paged_context *>(mctx)) {
-        auto inp = build_attn_inp_kv_paged_impl(ctx0, cparams, hparams, mctx_paged);
+        auto inp = build_attn_inp_kv_paged_impl(ctx0, cparams, hparams, mctx_paged, ubatch.n_tokens);
         return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
     }
 
     if (auto * mctx_hybrid = dynamic_cast<const llama_memory_hybrid_paged_context *>(mctx)) {
-        auto inp = build_attn_inp_kv_paged_impl(ctx0, cparams, hparams, mctx_hybrid->get_attn());
+        auto inp = build_attn_inp_kv_paged_impl(ctx0, cparams, hparams, mctx_hybrid->get_attn(), ubatch.n_tokens);
         return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
     }
 
@@ -7106,7 +7101,8 @@ static std::unique_ptr<llm_graph_input_attn_kv_paged> build_attn_inp_kv_paged_im
            ggml_context * ctx0,
      const llama_cparams & cparams,
     const llama_hparams & hparams,
-    const llama_kv_cache_paged_context * mctx_cur) {
+    const llama_kv_cache_paged_context * mctx_cur,
+                 uint32_t query_tokens) {
 
     auto inp = std::make_unique<llm_graph_input_attn_kv_paged>(hparams, cparams, mctx_cur);
     inp->storage_generation = mctx_cur->get_storage_generation();
@@ -7114,6 +7110,17 @@ static std::unique_ptr<llm_graph_input_attn_kv_paged> build_attn_inp_kv_paged_im
     const int32_t n_tokens   = mctx_cur->get_n_tokens();
     const int32_t batch_size = mctx_cur->get_batch_size();
     const int32_t max_blocks = mctx_cur->get_max_blocks();
+
+    if (cparams.kvarn.type == LLAMA_KVARN_K4V4_G128) {
+        const int32_t n_kv = mctx_cur->get_kvarn_n_kv();
+        inp->kvarn_write = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, query_tokens);
+        inp->kvarn_read  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_kv);
+        inp->kvarn_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, query_tokens);
+        ggml_set_input(inp->kvarn_write);
+        ggml_set_input(inp->kvarn_read);
+        ggml_set_input(inp->kvarn_mask);
+        return inp;
+    }
 
     // Create the GGML descriptors
     inp->paged_write_slots   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
@@ -7134,7 +7141,7 @@ static std::unique_ptr<llm_graph_input_attn_kv_paged> build_attn_inp_kv_paged_im
 llm_graph_input_attn_kv_paged * llm_graph_context::build_attn_inp_kv_paged() const {
     const auto * mctx_paged = static_cast<const llama_kv_cache_paged_context *>(mctx);
 
-    auto inp = build_attn_inp_kv_paged_impl(ctx0, cparams, hparams, mctx_paged);
+    auto inp = build_attn_inp_kv_paged_impl(ctx0, cparams, hparams, mctx_paged, ubatch.n_tokens);
 
     return (llm_graph_input_attn_kv_paged *) res->add_input(std::move(inp));
 }
@@ -8231,7 +8238,7 @@ llm_graph_input_mem_hybrid_paged * llm_graph_context::build_inp_mem_hybrid_paged
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_paged_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl(ctx0, ubatch, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_kv_paged_impl(ctx0, cparams, hparams, mctx_cur->get_attn());
+    auto inp_attn = build_attn_inp_kv_paged_impl(ctx0, cparams, hparams, mctx_cur->get_attn(), ubatch.n_tokens);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_paged>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
