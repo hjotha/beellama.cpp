@@ -547,6 +547,14 @@ public:
 
     const llama_kv_cache_context * mctx;
     const llm_graph_kv_tail_identity tail_identity;
+
+protected:
+    // Paged attention tracks its storage generation instead of a conventional KV tail.
+    llm_graph_input_attn_kv(const llama_hparams & hparams, const llama_cparams & cparams) :
+        hparams(hparams),
+        cparams(cparams),
+        mctx(nullptr) {
+    }
 };
 
 // V-less input for the KV cache
@@ -591,7 +599,7 @@ public:
             const llama_hparams & hparams,
             const llama_cparams & cparams,
             const llama_kv_cache_paged_context * mctx) :
-        llm_graph_input_attn_kv(hparams, cparams, nullptr),
+        llm_graph_input_attn_kv(hparams, cparams),
         mctx(mctx) {
     }
     ~llm_graph_input_attn_kv_paged() = default;

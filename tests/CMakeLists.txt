@@ -834,6 +834,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -a "^qwen35$" -s 12345 -o "${QWEN35_MODEL_DIR}")
     set_tests_properties(test-generate-qwen35-models PROPERTIES FIXTURES_SETUP generate-qwen35-models)
 
+    if (GGML_CPU)
+        llama_build_and_test(test-paged-kv.cpp LINK llama ARGS "${QWEN35_MODEL_DIR}/qwen35-dense.gguf")
+        set_tests_properties(test-paged-kv PROPERTIES FIXTURES_REQUIRED generate-qwen35-models)
+    endif()
+
     foreach(mode target prepare-failure)
         llama_test(
             test-save-load-state
