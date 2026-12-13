@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import torch
@@ -9,8 +10,9 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "gguf-py"))
 
 import gguf
+from conversion import get_model_class
 from conversion.qwen import Qwen3NextModel
-from conversion.qwen4exp import Qwen4ExpTextModel
+from conversion.qwen4exp import Qwen4ExpTextModel, Qwen4ExpVisionModel
 
 
 def make_model(*, mtp_only: bool, ple_layers: list[int]) -> Qwen4ExpTextModel:
@@ -104,8 +106,47 @@ def test_regular_model_retains_ple_metadata() -> None:
     assert any("ple.layer_multipliers" in key for key in keys)
 
 
+def test_qwen4_conversion() -> None:
+    for family in ("Qwen4", "Qwen4Moe"):
+        assert get_model_class(family + "ForCausalLM") is Qwen4ExpTextModel
+        assert get_model_class(family + "ForConditionalGeneration") is Qwen4ExpTextModel
+        assert get_model_class(family + "ForConditionalGeneration", mmproj=True) is Qwen4ExpVisionModel
+
+    mapping = gguf.get_tensor_name_map(gguf.MODEL_ARCH.QWEN4EXP, 2)
+    for proj in ("gate", "up", "down"):
+        assert mapping.get_name(f"model.layers.0.mlp.{proj}_proj") == f"blk.0.ffn_{proj}"
+
+    model = make_model(mtp_only=False, ple_layers=[])
+    del model.hparams["ple_layer_ids"]
+    model.hparams["layer_types"] = ["indexed_attention", "linear_attention"]
+    with patch.object(Qwen3NextModel, "set_gguf_parameters"):
+        model.set_gguf_parameters()
+    assert not any("ple." in key for key in metadata_keys(model))
+    assert model.gguf_writer.kv_data[0]["qwen4exp.attention.compress_ratios"].value == [2, 0, 2]
+
+
+def test_qwen4_tokenizer() -> None:
+    model = make_model(mtp_only=False, ple_layers=[])
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        compat = root / "tokenizer-compat"
+        compat.mkdir()
+        (compat / "tokenizer.json").write_text('{"model":{"ignore_merges":true}}')
+        model.dir_model = root
+        with patch.object(Qwen3NextModel, "get_vocab_base_pre", return_value="qwen35"), \
+                patch.object(Qwen3NextModel, "set_vocab", side_effect=lambda: seen.append(model.get_vocab_base_pre(None))):
+            seen = []
+            model.set_vocab()
+            assert model.dir_model == root
+            (root / "tokenizer.json").write_text('{"model":{"ignore_merges":false}}')
+            model.set_vocab()
+            assert seen == ["qwen4", "qwen35"]
+
+
 if __name__ == "__main__":
     test_mtp_only_filters_ple_but_preserves_hyper_connection_mixer()
     test_mtp_only_omits_ple_metadata_but_keeps_non_ple_parameters()
     test_regular_model_retains_ple_metadata()
-    print("Qwen4Exp MTP conversion: 3 tests passed")
+    test_qwen4_conversion()
+    test_qwen4_tokenizer()
+    print("Qwen4 and Qwen4Exp MTP conversion: 5 tests passed")

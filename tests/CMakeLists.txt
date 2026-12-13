@@ -673,6 +673,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         LABEL main
         ARGS --test-mtp-kvarn-routing
     )
+    llama_test(test-llama-archs NAME test-qwen4 LABEL main ARGS --test-qwen4)
     llama_test(
         test-llama-archs
         NAME test-mtp-qwen4exp

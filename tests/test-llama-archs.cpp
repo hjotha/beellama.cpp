@@ -194,6 +194,7 @@ static void usage(char ** argv) {
     LOG("      --test-mtp-ubatch-sync   Run the Bee MTP ubatch sync regression\n");
     LOG("      --test-mtp-request-reset Run the Bee MTP request reset regression\n");
     LOG("      --test-mtp-kvarn-routing Run the Bee MTP KVarN routing regression\n");
+    LOG("      --test-qwen4            Check Qwen4 BPE, dense and MoE decode\n");
     LOG("      --test-mtp-qwen4exp     Run the qwen4exp native MTP decode/rollback regression\n");
     LOG("      --test-kvarn-state-restore Run the Bee KVarN self-contained state restore regression\n");
     LOG("      --test-qsa-exact-tail Run the QSA body/exact mask regression\n");
@@ -1046,6 +1047,57 @@ const auto prefill = [&](const std::vector<uint8_t> & carry) {
         throw std::runtime_error("previous-request MTP carry contaminated the new prompt's draft cache");
     }
 
+    return 0;
+}
+
+static int test_qwen4() {
+    for (bool moe : {false, true}) {
+        auto meta = get_gguf_ctx(LLM_ARCH_QWEN4EXP, moe);
+        if (!moe) {
+            gguf_remove_key(meta.get(), "qwen4exp.ple.layers");
+        }
+
+        // "ab" exists but has no merge rule. Qwen4 must take the direct vocabulary hit.
+        kv_writer ms(LLM_ARCH_QWEN4EXP, meta.get());
+        std::vector<std::string> tokens = { "<bos>", "<eos>", "a", "b", "ab", "aa" };
+        while (tokens.size() < 128) {
+            tokens.push_back("tok_" + std::to_string(tokens.size()));
+        }
+        ms.add_kv(LLM_KV_TOKENIZER_MODEL, "gpt2");
+        ms.add_kv(LLM_KV_TOKENIZER_PRE, "qwen4");
+        ms.add_kv(LLM_KV_TOKENIZER_LIST, tokens);
+        ms.add_kv(LLM_KV_TOKENIZER_MERGES, std::vector<std::string>{"a a"});
+        auto mp = llama_model_default_params();
+        mp.n_gpu_layers = 0;
+        tensor_data_params data = { 42, 0.05f };
+        llama_model_ptr model(llama_model_init_from_user(meta.get(), set_tensor_data, &data, mp));
+        if (!model) {
+            throw std::runtime_error("failed to load Qwen4 fixture");
+        }
+        llama_token ids[2];
+        if (llama_tokenize(llama_model_get_vocab(model.get()), "ab", 2, ids, 2, false, false) != 1 || ids[0] != 4) {
+            throw std::runtime_error("Qwen4 tokenizer failed to bypass merges");
+        }
+
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 128;
+        cp.n_threads = cp.n_threads_batch = 2;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        if (!ctx) {
+            throw std::runtime_error("failed to create Qwen4 context");
+        }
+        llama_token prompt[] = {ids[0], 2, 3, 5};
+        for (int n : {4, 1}) {
+            if (llama_decode(ctx.get(), llama_batch_get_one(prompt, n)) != 0) {
+                throw std::runtime_error("Qwen4 decode failed");
+            }
+            const float * logits = llama_get_logits_ith(ctx.get(), -1);
+            if (!logits || !std::all_of(logits, logits + tokens.size(), [](float v) { return std::isfinite(v); })) {
+                throw std::runtime_error("invalid Qwen4 logits");
+            }
+        }
+        LOG_INF("Qwen4 %s: tokenizer, prefill and decode OK\n", moe ? "MoE" : "dense");
+    }
     return 0;
 }
 
@@ -2340,7 +2392,6 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN3VLMOE:
         case LLM_ARCH_QWEN35MOE:
-        case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_PHIMOE:
         case LLM_ARCH_DBRX:
         case LLM_ARCH_OLMOE:
@@ -2400,6 +2451,7 @@ static bool moe_implemented(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_REFACT:
+        case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_MINICPM:
         case LLM_ARCH_GRANITE:
         case LLM_ARCH_GRANITE_MOE:
@@ -2854,6 +2906,7 @@ int main(int argc, char ** argv) {
     bool test_mtp_sync = false;
     bool test_mtp_reset = false;
     bool test_mtp_kvarn = false;
+    bool run_qwen4 = false;
     bool test_qwen4exp_mtp = false;
     bool test_kvarn_restore = false;
     bool test_qsa_tail = false;
@@ -2934,6 +2987,8 @@ int main(int argc, char ** argv) {
             test_mtp_reset = true;
         } else if (strcmp(argv[i], "--test-mtp-kvarn-routing") == 0) {
             test_mtp_kvarn = true;
+        } else if (strcmp(argv[i], "--test-qwen4") == 0) {
+            run_qwen4 = true;
         } else if (strcmp(argv[i], "--test-mtp-qwen4exp") == 0) {
             test_qwen4exp_mtp = true;
         } else if (strcmp(argv[i], "--test-kvarn-state-restore") == 0) {
@@ -2972,6 +3027,9 @@ int main(int argc, char ** argv) {
         }
         if (test_mtp_kvarn) {
             return test_mtp_kvarn_routing(seed);
+        }
+        if (run_qwen4) {
+            return test_qwen4();
         }
         if (test_qwen4exp_mtp) {
             return test_mtp_qwen4exp(seed, 0) || test_mtp_qwen4exp(seed, 4);
