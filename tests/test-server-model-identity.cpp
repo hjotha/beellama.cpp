@@ -101,6 +101,13 @@ int main(int argc, char ** argv) {
     fs::copy_file(argv[1], model);
     const auto identity = server_model_identity::prepare(model.string(), {});
     CHECK(identity.source_count() == 1 && identity.fingerprint().size() == 64);
+    auto vision = identity;
+    vision.mark_adaptive_vision();
+    CHECK(vision.fingerprint().size() == 64 && vision.fingerprint() != identity.fingerprint());
+    auto reload = identity;
+    reload.mark_adaptive_vision();
+    CHECK(vision.fingerprint() == reload.fingerprint());
+    vision.verify_sources();
     identity.verify_sources();
 
     const auto copy = dir/"same-bytes.gguf";

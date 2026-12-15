@@ -3435,7 +3435,12 @@ std::string common_context_adaptive_error(const common_params & params, int32_t 
         }
     }
     if (!params.mmproj.path.empty() || !params.mmproj.url.empty() || !params.mmproj.hf_repo.empty() || !params.mmproj.docker_repo.empty()) {
-        return "adaptive context does not support multimodal models";
+        // The target stays on its single CUDA device. Never implicitly place
+        // the projector in memory reserved for the largest adaptive profile.
+        if (params.mmproj_use_gpu && (!params.mmproj_device ||
+                (!params.devices.empty() && params.mmproj_device == params.devices.front()))) {
+            return "adaptive context requires a separate --mmproj-device or CPU projection";
+        }
     }
     if (!params.lora_adapters.empty() || !params.control_vectors.empty()) {
         return "adaptive context does not support LoRA or control vectors";

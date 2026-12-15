@@ -493,3 +493,10 @@ server_model_identity server_model_identity::prepare(const std::string & loader_
     result.verify_sources(); // Earlier shards must still match after hashing later shards.
     return result;
 }
+
+// Only text prefixes are persisted. Separate their deployment shape from
+// plain text servers without changing any existing text-only fingerprint.
+void server_model_identity::mark_adaptive_vision() {
+    const std::string material = "adaptive-vision-text-v1:" + digest;
+    digest = hash_sha256_hex(material.data(), material.size());
+}

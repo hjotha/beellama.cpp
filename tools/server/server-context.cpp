@@ -4424,8 +4424,18 @@ private:
         return p >= 0.0f ? p : (adaptive_p_min_base >= 0.0f ? adaptive_p_min_base : params_base.speculative.draft.p_min);
     }
 
+    // Managed NextN verifies contiguous token IDs. Image embeddings and
+    // M-RoPE positions cannot be replayed as a token-only draft sequence.
+    // Use the same context budget and KV layout, rebuilding the draft when
+    // the next text request arrives, even within the same size profile.
+    bool adaptive_media_mode = false;
+
+    bool needs_media_mode(const server_task & task) const {
+        return mctx && task.tokens.has_media() && adaptive_draft_n_for_profile(task.context_profile) > 0;
+    }
+
     void apply_profile_params(common_context_profile profile) {
-        const int32_t draft_n = adaptive_draft_n_for_profile(profile);
+        const int32_t draft_n = adaptive_media_mode ? 0 : adaptive_draft_n_for_profile(profile);
         const int32_t draft_n_max = std::max({
             adaptive_draft_n_short, adaptive_draft_n_medium,
             adaptive_draft_n_long, adaptive_draft_n_xlong, adaptive_draft_n_xxlong,
@@ -6009,7 +6019,7 @@ private:
             return;
         }
         // get_text_tokens() (not get_tokens()): media-safe accessor that never trips the
-        // get_tokens() GGML_ASSERT(!has_mtmd) under mmproj. For this no-media prompt (has_media()
+        // get_tokens() media assertion under mmproj. For this no-media prompt (has_media()
         // false, guarded above) it equals the full token-id prefix, so the persisted token stream
         // and the block-hash key are byte-identical to what a text-only server would write.
         const llama_tokens toks = slot.prompt.tokens.get_text_tokens();
@@ -6445,6 +6455,9 @@ private:
             adaptive_model_identity.reset();
             try {
                 prepared_identity.emplace(server_model_identity::prepare(params.model.path, params.kv_overrides));
+                if (adaptive && !params.mmproj.path.empty()) {
+                    prepared_identity->mark_adaptive_vision();
+                }
             } catch (const std::exception & error) {
                 SRV_ERR("failed to prepare adaptive model identity: %s\n", error.what());
                 return false;
@@ -6866,6 +6879,10 @@ private:
             {
                 const int n_ubatch = llama_n_ubatch(ctx_tgt);
                 const bool is_mixed = use_mixed_batch();
+                if (adaptive && (is_mixed || mmproj_usage.use_non_causal)) {
+                    SRV_ERR("%s", "adaptive vision requires causal image decoding across microbatches\n");
+                    return false;
+                }
                 if (is_mixed || mmproj_usage.use_non_causal) {
                     const int n_max = is_mixed ? n_ubatch / 2 : n_ubatch;
                     if (mmproj_usage.image_max_tokens > n_max) {
@@ -7499,6 +7516,8 @@ private:
     }
 
     void bind_slots_to_active_context() {
+        draft_owns_state = server_draft_context_owns_state(
+                ctx_dft != nullptr, common_speculative_draft_memory_is_shared(spec.get()));
         if (auto_cache_enabled()) {
             cur_fp = auto_compute_fingerprint();
             auto_index_scan();
@@ -7541,7 +7560,7 @@ private:
 
         // a file without a NextN block cannot create an MTP context; treat the
         // profile as non-speculative instead of failing the adaptive transition
-        const bool use_mtp = adaptive_draft_n_for_profile(profile) > 0 &&
+        const bool use_mtp = params_base.speculative.draft.n_max > 0 &&
                 llama_model_n_layer_nextn(model_tgt) > 0;
         if (!use_mtp) {
             ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
@@ -7600,7 +7619,7 @@ private:
         for (auto it = prompt_cache->states.rbegin(); it != prompt_cache->states.rend(); ++it) {
             const auto & state = *it;
             if (state.quarantined || state.data.main.empty() || state.prompt.tokens.empty() ||
-                    state.model != model_tgt || state.prompt.tokens.has_mtmd ||
+                    state.model != model_tgt || state.prompt.tokens.has_media() ||
                     state.model_instance != llama_model_mtp_weights_get_info(model_tgt).model_instance ||
                     state.prompt.tokens.size() > llama_n_ctx_seq(ctx_tgt) ||
                     !common_prompt_cache_layout_convertible(state.layout_tgt, target_layout) ||
@@ -7864,7 +7883,9 @@ private:
         // A poisoned wavefront context refuses every decode; rebuild it even
         // when the requested profile is already active.
         const bool poisoned = ctx_tgt && llama_wavefront_context_poisoned(ctx_tgt);
-        if (requested == active_context_profile && !poisoned) {
+        const bool media = incoming && needs_media_mode(*incoming);
+        const bool old_media = adaptive_media_mode;
+        if (requested == active_context_profile && media == old_media && !poisoned) {
             return true;
         }
         if (poisoned) {
@@ -7970,8 +7991,9 @@ private:
             params_base.speculative.draft.ctx_dft = nullptr;
             params_base.speculative.shadow.ctx_tgt = nullptr;
             params_base.speculative.shadow.ctx_dft = nullptr;
+            adaptive_media_mode = old_media;
             apply_profile_params(old_profile);
-            const bool old_resident = adaptive_draft_n_for_profile(old_profile) > 0;
+            const bool old_resident = params_base.speculative.draft.n_max > 0;
             if (!llama_model_mtp_weights_set_resident(model_tgt,
                     old_resident, adaptive_test_mtp_fault("rollback", old_profile, old_resident))) {
                 ctx_tgt = nullptr;
@@ -8004,9 +8026,12 @@ private:
 
         discard_context();
 
+        adaptive_media_mode = media;
         apply_profile_params(requested);
-
-        const bool resident = adaptive_draft_n_for_profile(requested) > 0;
+        if (old_media != media) {
+            SRV_INF("adaptive vision: target-only media mode=%d\n", int(media));
+        }
+        const bool resident = params_base.speculative.draft.n_max > 0;
         const auto req_name = adaptive_status_profile_name((int) requested);
         if (!llama_model_mtp_weights_set_resident(model_tgt, resident,
                 adaptive_test_mtp_fault("candidate", requested, resident))) {
@@ -9694,7 +9719,9 @@ private:
         e.identity_available = adaptive_model_identity.has_value();
         e.unmodified_model = params_base.lora_adapters.empty() && slot.lora.empty() &&
                 params_base.control_vectors.empty();
-        e.text_only = mctx == nullptr;
+        // Adaptive vision has a distinct model identity. Only plain token
+        // sequences may pass through the native text snapshot format.
+        e.text_only = !mctx || (common_context_is_adaptive(params_base) && !e.media);
         return save ? server_native_slot::save_allowed(e, &error) :
                       server_native_slot::restore_allowed(e, &error);
     }
@@ -10689,6 +10716,7 @@ private:
 
                     if (common_context_is_adaptive(params_base) &&
                             (task.context_profile != active_context_profile ||
+                             needs_media_mode(task) != adaptive_media_mode ||
                              (ctx_tgt && llama_wavefront_context_poisoned(ctx_tgt)))) {
                         if (!adaptive_slots_idle()) {
                             SRV_DBG("adaptive profile transition waits for idle slots, id_task = %d\n", id_task);
@@ -11053,6 +11081,9 @@ private:
                             if (!adaptive_model_identity) {
                                 throw std::runtime_error("adaptive model identity is unavailable");
                             }
+                            if (slot->prompt.tokens.has_media()) {
+                                throw std::runtime_error("adaptive slot snapshots require a text-only prompt");
+                            }
                             const size_t max_file_bytes = adaptive_slot_max_file_bytes(
                                 *slot, ctx_tgt, ctx_dft, params_base.ctx_size_mtp_short, params_base.ctx_size_mtp,
                                 adaptive_max_ctx(), params_base.cache_ram_mib, params_base.n_ctx_checkpoints);
@@ -11416,7 +11447,7 @@ private:
                                     adaptive_long_ctx, max_file_bytes, true);
                             }
 
-                            if (snapshot.profile != (uint32_t) active_context_profile) {
+                            if (adaptive_media_mode || snapshot.profile != (uint32_t) active_context_profile) {
                                 mutation_started = true;
                                 if (!switch_adaptive_context((common_context_profile) snapshot.profile)) {
                                     throw std::runtime_error("adaptive context profile transition failed");
@@ -12603,7 +12634,7 @@ private:
                                 // PER-REQUEST has_media() (not the server-wide has_mtmd) so an --mmproj server
                                 // still caches its text-only turns: a no-media prompt has no NULL placeholders,
                                 // so get_text_tokens() equals the full token-id prefix and does not trip the
-                                // get_tokens() GGML_ASSERT(!has_mtmd); a turn carrying an image (and every turn
+                                // get_tokens() media assertion; a turn carrying an image (and every turn
                                 // after it) is skipped. auto_restore_into_slot byte-verifies tokens + fingerprint
                                 // and falls back to a normal prefill on any mismatch/failure (invariants 2/3/4).
                                 // media-prefix caching intentionally unsupported: token-ids cannot identify image content.

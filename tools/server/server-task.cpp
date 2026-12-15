@@ -2255,7 +2255,7 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
     const auto pos_dft = ctx_dft ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft), id_slot) : -1;
     const size_t evaluated = prompt.tokens.size_up_to_pos(pos_tgt + 1);
     if (pos_tgt < 0 || !evaluated || prompt.tokens.pos_next(evaluated) != pos_tgt + 1 ||
-            (info.managed && prompt.tokens.has_mtmd)) {
+            (info.managed && prompt.tokens.has_media())) {
         last_reason = "prompt tokens do not cover evaluated positions";
         return false;
     }
@@ -2466,6 +2466,9 @@ server_prompt_cache_result server_prompt_cache::restore_impl(server_prompt & pro
     const bool converted_mode =
         !common_prompt_cache_layout_reusable(state.layout_tgt, target_layout) &&
         common_prompt_cache_layout_convertible(state.layout_tgt, target_layout);
+    if (converted_mode && state.prompt.tokens.has_media()) {
+        return miss("cannot convert a multimodal prefix");
+    }
     if ((!common_prompt_cache_layout_reusable(state.layout_tgt, target_layout) && !converted_mode && !native_kvarn_import_mode) ||
             (!converted_mode && !native_kvarn_import_mode && ctx_dft && state.has_draft() &&
              !common_prompt_cache_layout_reusable(state.layout_dft, common_prompt_cache_layout(ctx_dft)))) {
@@ -2478,7 +2481,7 @@ server_prompt_cache_result server_prompt_cache::restore_impl(server_prompt & pro
         return miss("snapshot does not fit destination context");
     }
     if (state.pos_dft < -1 || state.prompt.tokens.pos_next() != state.pos_tgt + 1 ||
-            (info.managed && state.prompt.tokens.has_mtmd)) {
+            (info.managed && state.prompt.tokens.has_media())) {
         return miss("snapshot tokens and positions disagree", true);
     }
     try {

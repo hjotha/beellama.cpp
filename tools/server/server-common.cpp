@@ -799,7 +799,8 @@ void server_tokens::insert(const llama_tokens & inp_tokens) {
 }
 
 const llama_tokens & server_tokens::get_tokens() const {
-    GGML_ASSERT(!has_mtmd);
+    // Raw ids are complete for text requests even when a projector is loaded.
+    GGML_ASSERT(!has_media());
     return tokens;
 }
 

@@ -16,6 +16,7 @@ public:
 
     // Throws on an observed source change. Uses metadata only, never hashes again.
     void verify_sources() const;
+    void mark_adaptive_vision();
     const std::string & fingerprint() const { return digest; }
     size_t source_count() const { return sources.size(); }
 
