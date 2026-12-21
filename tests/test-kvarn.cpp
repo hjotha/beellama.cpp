@@ -4297,7 +4297,7 @@ static void test_odd_offset_record_decode_gpu() {
     ggml_backend_free(gpu_backend);
 }
 
-static void test_d256_k4_split_decode_gpu() {
+static void test_d256_k4_split_decode_gpu(bool pressure = false) {
     scoped_test_env clear_max("GGML_CUDA_KVARN_SPLIT_MAX_Q", nullptr);
     scoped_test_env clear_budget("GGML_CUDA_KVARN_SPLIT_PARTIAL_MB", nullptr);
     scoped_test_env clear_portable("GGML_KVARN_TEST_FORCE_PORTABLE_FATTN", nullptr);
@@ -4331,9 +4331,15 @@ static void test_d256_k4_split_decode_gpu() {
         routes.second(&stats);
         require_close_f32_rmse(actual, expected, 1e-2f,
                 "D256 K4 split decode differs from CPU materialized reference");
-        require(stats.decode_split > 0 && stats.split_reduce > 0 &&
-                stats.geometry_split_64 > 0 && stats.materialize_fallback == 0,
-                "D256 K4 test did not execute 64-token split decode");
+        if (pressure) {
+            require(stats.decode_split == 0 && stats.generic_mma + stats.portable_native > 0 &&
+                    stats.materialize_fallback == 0,
+                    "D256 K4 decode grew split scratch despite insufficient headroom");
+        } else {
+            require(stats.decode_split > 0 && stats.split_reduce > 0 &&
+                    stats.geometry_split_64 > 0 && stats.materialize_fallback == 0,
+                    "D256 K4 test did not execute 64-token split decode");
+        }
         if (!options.all_masked) {
             require(std::any_of(expected.begin(), expected.end(), [](float x) { return std::fabs(x) > 1e-5f; }),
                     "D256 K4 reference output is unexpectedly all zero");
@@ -4354,6 +4360,12 @@ static void test_d256_k4_split_decode_gpu() {
         std::fflush(stdout);
     };
 
+    if (pressure) {
+        check(1, 107630, 24, 4, true, {});
+        ggml_backend_free(cpu);
+        ggml_backend_free(gpu);
+        return;
+    }
     for (int nq : { 1, 2, 3, 7 }) {
         for (int nkv : { 127, 128, 129, 255, 256, 257, 1024 }) {
             check(nq, nkv, 6, 1, false, {});
@@ -4433,33 +4445,33 @@ static void test_native_split_budget_gpu() {
         }
     }
     }
-    // The automatic distributed-attention reserve must not change ordinary
-    // CUDA-only MTP at the production prefix length. Explicit scratch budgets
-    // still opt that path into the bounded native fallback.
-    const auto run_plain = [&](test_kvarn_route_stats & stats) {
+    // The 64 MiB conservative split budget also applies to local attention.
+    // At 72,704 tokens, two queries fit (~54 MiB) and three exceed it (~80 MiB).
+    // Reverse each decision with an explicit budget and compare the results.
+    const auto run_plain = [&](int nq, const char * budget, bool expect_split) {
+        scoped_test_env explicit_budget("GGML_CUDA_KVARN_SPLIT_PARTIAL_MB", budget);
         routes.first();
         auto out = test_native_flash_attention_output(
-                backend, true, true, 256, 4, 4, 3, 24, 4, 72704, 5,
+                backend, true, true, 256, 4, 4, nq, 24, 4, 72704, 5,
                 false, nullptr, false, 128, false, GGML_TYPE_F16, 0, false,
                 false, -1, true);
+        auto stats = make_test_kvarn_route_stats();
         routes.second(&stats);
+        require(stats.materialize_fallback == 0, "local split budget materialized native records");
+        if (expect_split) {
+            require(stats.decode_split > 0, "local split decode rejected an in-budget batch");
+        } else {
+            require(stats.decode_split == 0 && stats.generic_mma + stats.portable_native > 0,
+                    "local split decode exceeded the scratch budget");
+        }
         return out;
     };
-    auto plain_default_stats = make_test_kvarn_route_stats();
-    auto plain_bounded_stats = make_test_kvarn_route_stats();
-    const auto plain_default = run_plain(plain_default_stats);
-    std::vector<float> plain_bounded;
-    {
-        scoped_test_env explicit_budget("GGML_CUDA_KVARN_SPLIT_PARTIAL_MB", "1");
-        plain_bounded = run_plain(plain_bounded_stats);
+    for (int nq : {2, 3}) {
+        const auto automatic = run_plain(nq, nullptr, nq == 2);
+        const auto overridden = run_plain(nq, nq == 2 ? "1" : "128", nq == 3);
+        require_close_f32_rmse(overridden, automatic, 1e-3f,
+                "explicit CUDA-only scratch budget changed attention output");
     }
-    require(plain_default_stats.decode_split > 0 && plain_default_stats.materialize_fallback == 0,
-            "automatic split budget changed CUDA-only long-context verification");
-    require(plain_bounded_stats.decode_split == 0 && plain_bounded_stats.materialize_fallback == 0 &&
-            plain_bounded_stats.generic_mma + plain_bounded_stats.portable_native > 0,
-            "explicit CUDA-only scratch budget did not select bounded native attention");
-    require_close_f32_rmse(plain_bounded, plain_default, 1e-3f,
-            "explicit CUDA-only scratch budget changed attention output");
     ggml_backend_free(backend);
 }
 
@@ -7681,6 +7693,14 @@ static void test_flexible_tail_gpu() {
 
 int main() {
     ggml_backend_load_all();
+
+    if (std::getenv("GGML_KVARN_TEST_D256_K4_PRESSURE_ONLY") != nullptr) {
+        // CUDA graph build: force a zero growth budget without filling the GPU.
+        scoped_test_env headroom("GGML_CUDA_GRAPH_RECOVERY_HEADROOM_MB", "1048576");
+        test_d256_k4_split_decode_gpu(true);
+        std::puts("test-kvarn: D256 K4 low-memory decode parity OK");
+        return 0;
+    }
 
     if (std::getenv("GGML_KVARN_TEST_D256_K4_SPLIT_ONLY") != nullptr) {
         test_d256_k4_split_decode_gpu();

@@ -8,6 +8,7 @@
 #include "fattn-mma-kvarn.cuh"
 #include "fattn-kvarn-portable.cuh"
 #include "kvarn.cuh"
+#include "pool-allocation-plan.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -608,6 +609,30 @@ static bool ggml_cuda_flash_attn_ext_kvarn_vec_supported(
         ggml_cuda_fattn_kvarn_fast_decode_pair_enabled(plan.k.bits, plan.v.bits);
 }
 
+// Reject a split before launching descriptor work or growing the pool.
+// The dispatcher can still use native attention with smaller scratch.
+static bool ggml_cuda_kvarn_split_fits(ggml_cuda_pool & pool, size_t n_desc,
+                                       size_t rows, int splits, int dim) {
+    size_t reserve = 2ull << 20;
+#ifdef USE_CUDA_GRAPH
+    reserve += ggml_backend_cuda_context::cuda_graph_memory_headroom_bytes();
+#endif
+    const bool fits = ggml_cuda_pool_plan::split_decode_fits(
+        pool, n_desc * sizeof(ggml_cuda_fattn_kvarn_desc), rows, splits, dim, reserve, []() {
+            size_t available = 0, total = 0;
+            return cudaMemGetInfo(&available, &total) == cudaSuccess ? available : size_t(0);
+        });
+    if (!fits) {
+        static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!warned.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("%s: insufficient CUDA headroom for KVarN split decode, "
+                          "trying lower-memory attention (rows=%zu, splits=%d, D=%d)\n",
+                          __func__, rows, splits, dim);
+        }
+    }
+    return fits;
+}
+
 template<int D>
 static bool ggml_cuda_flash_attn_ext_kvarn_vec_d(
         ggml_backend_cuda_context & ctx,
@@ -643,12 +668,16 @@ static bool ggml_cuda_flash_attn_ext_kvarn_vec_d(
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t stream = ctx.stream();
     const size_t n_desc = (size_t) plan.n_stream * plan.n_kv_heads;
+    const size_t rows = (size_t) plan.n_stream * n_q_heads;
+    if (!ggml_cuda_kvarn_split_fits(pool, n_desc, rows, n_splits, D)) {
+        return false;
+    }
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> k_desc(pool, n_desc);
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> v_desc(pool, n_desc);
     ggml_cuda_fattn_kvarn_init_descs(plan, k_desc.get(), v_desc.get(), 0, 0, stream);
 
-    const size_t partial_count = (size_t) plan.n_stream * n_q_heads * n_splits * D;
-    const size_t meta_count = (size_t) plan.n_stream * n_q_heads * n_splits;
+    const size_t partial_count = rows * n_splits * D;
+    const size_t meta_count = rows * n_splits;
     ggml_cuda_pool_alloc<float> partial(pool, partial_count);
     ggml_cuda_pool_alloc<float2> partial_meta(pool, meta_count);
     CUDA_CHECK(cudaMemsetAsync(partial_meta.get(), 0,
@@ -823,12 +852,16 @@ static bool ggml_cuda_flash_attn_ext_kvarn_decode_d(
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t stream = ctx.stream();
     const size_t n_desc = (size_t) plan.n_stream * plan.n_kv_heads;
+    const size_t rows = (size_t) plan.n_stream * n_q_heads * n_q;
+    if (!ggml_cuda_kvarn_split_fits(pool, n_desc, rows, n_splits, D)) {
+        return false;
+    }
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> k_desc(pool, n_desc);
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> v_desc(pool, n_desc);
     ggml_cuda_fattn_kvarn_init_descs(plan, k_desc.get(), v_desc.get(), 0, 0, stream);
 
-    const size_t partial_count = (size_t) plan.n_stream * n_q_heads * n_q * n_splits * D;
-    const size_t meta_count = (size_t) plan.n_stream * n_q_heads * n_q * n_splits;
+    const size_t partial_count = rows * n_splits * D;
+    const size_t meta_count = rows * n_splits;
     ggml_cuda_pool_alloc<float> partial(pool, partial_count);
     ggml_cuda_pool_alloc<float2> partial_meta(pool, meta_count);
     CUDA_CHECK(cudaMemsetAsync(partial_meta.get(), 0,

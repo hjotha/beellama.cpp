@@ -133,6 +133,35 @@ static void test_vmm() {
     assert(!plan::vmm_growth(0, 512, 0, 4096, requests, 3, growth));
 }
 
+static void test_split_decode_pressure() {
+    constexpr size_t MiB = 1024 * 1024;
+    struct device_pool {
+        size_t mapped;
+        bool allocation_growth(const size_t * sizes, size_t count, size_t & bytes) const {
+            return plan::vmm_growth(0, mapped, 2 * MiB, 32ull << 30, sizes, count, bytes);
+        }
+    };
+    // Qwen, 107630 tokens, D256, 24 heads, 128 tokens per split.
+    // 841 splits need 20 MiB after page rounding. A resident 12 MiB leaves
+    // 8 MiB of new pages, which cannot fit the 6.25 MiB observed at failure.
+    size_t available = 6 * MiB + MiB / 4;
+    int samples = 0;
+    auto free_bytes = [&]() { ++samples; return available; };
+    auto fits = [&](size_t resident, size_t reserve) {
+        return plan::split_decode_fits(device_pool{resident}, 1024, 24, 841, 256, reserve, free_bytes);
+    };
+    assert(!fits(12 * MiB, 0));
+    assert(samples == 1);
+    assert(fits(20 * MiB, 18 * MiB)); // fully cached, no device query
+    assert(samples == 1);
+    available = 26 * MiB - 1;
+    assert(!fits(12 * MiB, 18 * MiB));
+    ++available;
+    assert(fits(12 * MiB, 18 * MiB));
+    assert(!plan::split_decode_fits(device_pool{0}, 1024, std::numeric_limits<size_t>::max(),
+                                    2, 256, 0, free_bytes));
+}
+
 static void test_overflow_and_invalid_input() {
     const size_t max = std::numeric_limits<size_t>::max();
     size_t out = 123;
@@ -156,6 +185,7 @@ int main() {
     test_low_free_resident_window();
     test_legacy_differential();
     test_vmm();
+    test_split_decode_pressure();
     test_overflow_and_invalid_input();
     std::puts("CUDA pool allocation planner: cache policy, resident window,5000 differential cases and overflow passed (CPU only)");
     return 0;

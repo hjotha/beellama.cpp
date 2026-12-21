@@ -111,4 +111,27 @@ inline bool vmm_growth(size_t used, size_t mapped, size_t granularity, size_t li
     return true;
 }
 
+// KVarN split decode keeps both descriptors, the FP32 partials and a
+// (max, denominator) pair per split live at once. Only new pages need
+// headroom. Avoid a driver query on the hot path when the pool fits.
+template <typename Pool, typename FreeBytes>
+bool split_decode_fits(const Pool & pool, size_t desc_bytes, size_t rows,
+                       size_t splits, size_t dim, size_t reserve, FreeBytes free_bytes) {
+    size_t count, partial, meta;
+    if (!multiply(rows, splits, count) || !multiply(count, dim, partial) ||
+        !multiply(partial, sizeof(float), partial) || !multiply(count, 2 * sizeof(float), meta)) {
+        return false;
+    }
+    const size_t requests[] = {desc_bytes, desc_bytes, partial, meta};
+    size_t growth = 0;
+    if (!pool.allocation_growth(requests, 4, growth)) {
+        return false;
+    }
+    if (growth == 0) {
+        return true;
+    }
+    const size_t available = free_bytes();
+    return available >= reserve && growth <= available - reserve;
+}
+
 } // namespace ggml_cuda_pool_plan
