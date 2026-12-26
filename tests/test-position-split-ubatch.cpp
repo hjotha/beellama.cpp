@@ -236,30 +236,36 @@ int main() {
         }
     }
 
-    // Optional fields stay absent when splitting token-only input; decision
-    // order remains attached to each selected token, with independent storage.
+    // Every selected token keeps its pooling span and attention scope in
+    // independent storage, without adding any embedding or type pointers.
     {
         auto source = make_ubatch(300, 400, NKEEP);
-        source.data->decision_order.resize(source.n_tokens);
         for (uint32_t i = 0; i < source.n_tokens; ++i) {
-            source.data->decision_order[i] = int32_t(17 + i * 3);
+            source.data->span.push_back(int32_t(1 + i / 4));
+            source.data->span_type.push_back(int32_t((i / 4) % 2));
+            source.data->attn_scope.push_back(int32_t(17 + i * 3));
         }
-        source.decision_order = source.data->decision_order.data();
+        source.span       = source.data->span.data();
+        source.span_type  = source.data->span_type.data();
+        source.attn_scope = source.data->attn_scope.data();
         std::vector<llama_ubatch> out;
         std::string err;
         check(llama_position_split::divide_ubatches_at_p({source}, P, NKEEP, out, err),
-                "decision-order token batch divides: " + err);
+                "token batch with spans and scopes divides: " + err);
         uint32_t index = 0;
         for (const auto & half : out) {
             check(half.type == nullptr && half.embd == nullptr && half.embd_state == nullptr,
                     "split token batch keeps optional embedding/type pointers null");
-            check(half.decision_order != nullptr, "split decision order is present");
+            check(half.span && half.span_type && half.attn_scope &&
+                    half.span != source.span + index && half.span_type != source.span_type + index &&
+                    half.attn_scope != source.attn_scope + index, "split owns its token metadata");
             for (uint32_t i = 0; i < half.n_tokens; ++i, ++index) {
-                check(half.decision_order && half.decision_order[i] == source.decision_order[index],
-                        "split decision order matches original token");
+                check(half.span && half.span[i] == source.span[index], "split preserves span");
+                check(half.span_type && half.span_type[i] == source.span_type[index], "split preserves span type");
+                check(half.attn_scope && half.attn_scope[i] == source.attn_scope[index], "split preserves attention scope");
             }
         }
-        check(index == source.n_tokens, "decision-order split covers every token");
+        check(index == source.n_tokens, "span and scope split covers every token");
         std::vector<float> hidden(source.n_tokens, 0.5f);
         source.embd_state = hidden.data();
         check(!llama_position_split::divide_ubatches_at_p({source}, P, NKEEP, out, err),

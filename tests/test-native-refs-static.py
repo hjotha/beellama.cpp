@@ -38,8 +38,8 @@ def main() -> None:
     require("server_native_refs::append" not in automatic,
             "the automatic native save must not journal separately from the shared publisher")
 
-    publisher = window(source, "bool publish_native_stream_slot(server_slot & slot", 9000,
-                       "shared native publisher")
+    start = source.index("bool publish_native_stream_slot(server_slot & slot")
+    publisher = source[start:source.index("void save_native_stream_slot(", start)]
     require("const auto registry_lock_held = [&store](const std::string & path) {\n"
             "                return store.owns_exclusive_for(path);"
             in publisher,
@@ -63,8 +63,9 @@ def main() -> None:
     committed = publisher.find("server_native_refs::append(slot_store, committed,")
     require(0 <= staged < pending < save_call < committed,
             "pending must be appended by the staged callback before the save, committed after it")
-    require("slot.position_split_p,\n                    staged_callback);" in publisher,
-            "the staged callback must be passed to server_route_state_save")
+    require("&store, nullptr, slot.position_split_p,\n                    staged_callback, rotate_callback);"
+            in publisher[save_call:committed],
+            "the save must receive the store lock, staged callback and rotation callback")
 
     # Retention must treat the journal as store metadata, not as a snapshot.
     require("server_native_refs::is_journal_file(std::filesystem::path(path).filename().string())"

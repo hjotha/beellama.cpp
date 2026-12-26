@@ -31,6 +31,24 @@ static inline bool server_speculative_rollback_requires_checkpoint(
           (type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && proposed_rollback > max_rollback);
 }
 
+// An oversized verification batch can leave no recurrent snapshots, even
+// when just one token was rejected. Full acceptance includes a bonus token.
+static inline bool server_speculative_needs_replay(
+        bool checkpoint_required, size_t n_draft, size_t n_returned) {
+    return checkpoint_required && n_returned <= n_draft;
+}
+
+// A guard can end acceptance on the final replay token. Decode only the
+// prefix and accept that exact token as the bonus to avoid replaying forever.
+static inline llama_token server_speculative_take_guard_token(llama_tokens & accepted, bool guard_fired) {
+    if (!guard_fired || accepted.size() <= 1) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const llama_token token = accepted.back();
+    accepted.pop_back();
+    return token;
+}
+
 static inline llama_pos server_speculative_draft_rollback_p0(
         llama_pos checkpoint_position, llama_pos target_pos_max) {
     return checkpoint_position > 0 ? checkpoint_position : target_pos_max + 1;
@@ -71,80 +89,6 @@ static inline server_speculative_draft_rollback_result server_speculative_draft_
         return SERVER_SPECULATIVE_DRAFT_ROLLBACK_CLEARED;
     }
     return SERVER_SPECULATIVE_DRAFT_ROLLBACK_FAILED;
-}
-
-// Some memory layouts need a durable checkpoint even when ordinary attention
-// retains the complete prefix (pos_min == 0). In that case the live suffix
-// threshold alone would not enter checkpoint selection.
-static inline bool server_prompt_reuse_requires_checkpoint_search(
-        bool      state_required,
-        llama_pos pos_min,
-        llama_pos pos_min_threshold) {
-    return state_required || pos_min >= pos_min_threshold;
-}
-
-static inline void server_prompt_cache_commit_source(std::string & source, size_t reused_tokens) {
-    if (!reused_tokens) source = "none";
-}
-
-static inline bool server_prompt_checkpoint_must_prune(
-        bool mtp, llama_pos pos_max, int64_t n_tokens,
-        llama_pos pos_next, int64_t n_prefix, int64_t n_past) {
-    // MTP's pending hidden row must stay within the restored continuation,
-    // even when later tokens still match the incoming request.
-    return pos_max > pos_next || n_tokens > n_prefix || (mtp && n_tokens > n_past);
-}
-
-// Durable KVarN checkpoints follow the physical descriptor boundary. Ordinary
-// standard and recurrent caches do not impose a Bee-specific prompt cadence.
-static inline int32_t server_prompt_reuse_alignment(int32_t kvarn_group) {
-    return kvarn_group > 0 ? kvarn_group : 1;
-}
-
-// A reduced physical ubatch preserves its seam even with a larger parent batch.
-// Otherwise checkpoint cuts use the logical batch; alignment1 stays unchanged.
-struct server_prompt_checkpoint_cadence {
-    int ubatch;
-    int batch_cap;
-    std::array<int, 3> offsets;
-
-    server_prompt_checkpoint_cadence(int batch, int requested_ubatch, int physical_ubatch, int alignment)
-        : ubatch(alignment > 1 ? physical_ubatch : requested_ubatch),
-          batch_cap(alignment > 1 && physical_ubatch < requested_ubatch ?
-                  std::min(batch, physical_ubatch) : batch),
-          offsets{4 + ubatch, 4, 1} {
-        GGML_ASSERT(batch > 0 && requested_ubatch > 0 && physical_ubatch > 0 &&
-                    physical_ubatch <= requested_ubatch && alignment > 0);
-    }
-
-    int n_last(int offset) const { return std::min(batch_cap, offset); }
-    bool near_end(int64_t total, int64_t processed) const { return total < processed + ubatch; }
-};
-
-static inline int64_t server_prompt_checkpoint_boundary(
-        int64_t n_prompt_tokens,
-        int64_t n_tokens_remaining,
-        int32_t alignment) {
-    GGML_ASSERT(alignment > 0);
-    const int64_t boundary = n_prompt_tokens - n_tokens_remaining;
-    return boundary > 0 ? boundary - boundary % alignment : 0;
-}
-
-// Keep durable checkpoints distributed across the context even when callers do
-// not provide chat message spans. This bounds historical reprocessing instead
-// of concentrating every checkpoint near the latest prompt tail.
-static inline int64_t server_prompt_checkpoint_interval(
-        int64_t n_ctx,
-        int32_t n_checkpoints,
-        int32_t min_step,
-        int32_t alignment) {
-    GGML_ASSERT(alignment > 0);
-    if (n_ctx <= 0 || n_checkpoints <= 0) {
-        return 0;
-    }
-    const int64_t budget_step = (n_ctx + n_checkpoints - 1) / n_checkpoints;
-    const int64_t requested = std::max<int64_t>(std::max(0, min_step), budget_step);
-    return ((requested + alignment - 1) / alignment) * alignment;
 }
 
 enum server_task_type {
@@ -204,6 +148,8 @@ struct server_control_response {
     mtmd_helper_gen_audio_out_mode out_mode  = MTMD_HELPER_GEN_AUDIO_OUT_AUTO;
     common_params_sampling         sampling;       // of the text tokens: tool call grammar and preserved tokens
     int32_t                        n_predict = -1; // text tokens and audio frames, -1: until the context is full
+    std::string                    lang;           // empty: model default
+    std::string                    voice;          // empty: model default
 };
 
 struct task_params {
@@ -352,6 +298,7 @@ struct server_task {
     struct decision {
         std::vector<llama_token> labels;       // logits of these tokens, at the last prompt token
         std::vector<int32_t>     label_groups; // if set, number of labels per output, the output is their max
+        std::vector<int32_t>     label_pos;    // if set, prompt position of each output, else the last token
         std::vector<int32_t>     markers;      // embeddings[column] at these prompt positions
         int32_t                  column = 0;
         // if set, embeddings is [q | k], and the output is instead the scaled dot product of q[pointer] and k[marker]
@@ -368,18 +315,21 @@ struct server_task {
             for (const int32_t marker : markers) {
                 pos = pos < 0 ? marker : std::min(pos, marker);
             }
-            for (size_t i = 0; i < order.size(); i++) {
-                if (order[i] != 0) {
+            for (size_t i = 0; i < span.size(); i++) {
+                if (span[i] != 0) {
                     return pos < 0 ? (int32_t) i : std::min(pos, (int32_t) i);
                 }
             }
             return pos;
         }
 
-        // for a joint head: one value per prompt token, see llama_batch_ext_set_decision_order()
-        // the scores are the first n_scores rows of the embeddings
-        std::vector<int32_t> order;
-        int32_t              n_scores = 0;
+        // joint head: span id of each prompt token, see llama_batch_ext_set_pool_span()
+        std::vector<int32_t> span;
+        // llama_pool_span_type of span k at index k - 1
+        std::vector<int32_t> span_types;
+
+        // one value per prompt token, see llama_batch_ext_set_attn_scope()
+        std::vector<int32_t> attn_scope;
     };
     decision decision;
 
@@ -403,7 +353,7 @@ struct server_task {
             case SERVER_TASK_TYPE_RERANK:
                 return true;
             case SERVER_TASK_TYPE_DECISION:
-                return !decision.markers.empty() || !decision.order.empty() || decision.pooled;
+                return !decision.markers.empty() || !decision.span.empty() || decision.pooled;
             default:
                 return false;
         }
@@ -707,7 +657,7 @@ struct server_task_result_embd : server_task_result {
 
 // one event of a realtime conversation: text and audio of the response being generated, or its end
 struct server_task_result_realtime : server_task_result {
-    std::string        text;
+    common_chat_input  content;             // the text with its token
     std::vector<float> audio;               // PCM F32 at the sample rate of mtmd_gen_audio_get_info()
     bool               response_done = false;
     bool               cancelled     = false;
@@ -857,324 +807,6 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
-};
-
-struct server_prompt {
-    server_tokens tokens;
-
-    std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
-
-    void clear() {
-        tokens.clear();
-        checkpoints.clear();
-    }
-
-    int n_tokens() const {
-        return tokens.size();
-    }
-
-    server_prompt clone() const {
-        return server_prompt {
-            tokens.clone(),
-            checkpoints,
-        };
-    }
-};
-
-enum server_prompt_state_kind {
-    SERVER_PROMPT_STATE_MAIN,
-    SERVER_PROMPT_STATE_DRAFT,
-    SERVER_PROMPT_STATE_SPECULATIVE,
-};
-
-enum server_prompt_reuse_reason {
-    SERVER_PROMPT_REUSE_NONE,
-    SERVER_PROMPT_REUSE_NATIVE,
-    SERVER_PROMPT_REUSE_CHECKPOINT,
-    SERVER_PROMPT_REUSE_SELF_CONTAINED,
-};
-
-struct server_prompt_reuse_plan {
-    size_t lexical_tokens = 0;
-    size_t restorable_tokens = 0;
-    server_prompt_reuse_reason reason = SERVER_PROMPT_REUSE_NONE;
-};
-
-static inline server_prompt_reuse_plan server_prompt_plan_reuse(
-        const server_prompt & prompt,
-        const server_tokens & requested,
-        int32_t reuse_alignment,
-        size_t native_restorable_tokens,
-        bool self_contained) {
-    const int32_t alignment = std::max(1, reuse_alignment);
-    server_prompt_reuse_plan result;
-    result.lexical_tokens = prompt.tokens.get_common_prefix(requested);
-    result.restorable_tokens = std::min(result.lexical_tokens, native_restorable_tokens);
-    if (result.restorable_tokens > 0) {
-        result.reason = SERVER_PROMPT_REUSE_NATIVE;
-    }
-
-    if (self_contained && result.lexical_tokens == prompt.tokens.size()) {
-        result.restorable_tokens = result.lexical_tokens;
-        result.reason = SERVER_PROMPT_REUSE_SELF_CONTAINED;
-        return result;
-    }
-
-    const llama_pos requested_p0 = requested.pos_next(result.lexical_tokens);
-    for (const auto & checkpoint : prompt.checkpoints) {
-        if (checkpoint->n_tokens > 0 &&
-                checkpoint->n_tokens <= int64_t(result.lexical_tokens) &&
-                checkpoint->n_tokens%alignment == 0 &&
-                checkpoint->pos_max <= requested_p0 &&
-                size_t(checkpoint->n_tokens) > result.restorable_tokens) {
-            result.restorable_tokens = size_t(checkpoint->n_tokens);
-            result.reason = SERVER_PROMPT_REUSE_CHECKPOINT;
-        }
-    }
-    return result;
-}
-
-static inline bool server_prompt_candidate_rollback_safe(
-        const server_prompt & prompt, const server_tokens & requested,
-        int32_t reuse_alignment, uint32_t native_rollback_limit) {
-    const auto plan = server_prompt_plan_reuse(prompt, requested, reuse_alignment, 0, true);
-    if (plan.restorable_tokens != 0 || native_rollback_limit == UINT32_MAX) {
-        return true;
-    }
-    const int64_t rollback = int64_t(prompt.tokens.pos_next()) - int64_t(prompt.tokens.pos_next(plan.lexical_tokens));
-    return rollback <= int64_t(native_rollback_limit);
-}
-
-// [TAG_SLOT_SAVE_ALIGNED] A slot save substitutes a prompt checkpoint for the live state
-// when the live state does not already end on a descriptor boundary. A hybrid/recurrent
-// memory cannot trim a suffix on restore, so an unaligned snapshot is reusable only by a
-// request that repeats it in full - anything shorter falls back to a cold re-prefill. The
-// newest aligned checkpoint is the closest boundary the memory can actually be rolled back
-// to, so it is the state worth persisting; the dropped tail is re-prefilled on the next
-// matching request.
-static inline std::shared_ptr<const common_prompt_checkpoint> server_prompt_save_aligned_checkpoint(
-        const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints,
-        int64_t n_tokens_live,
-        int32_t reuse_alignment) {
-    const int32_t alignment = std::max(1, reuse_alignment);
-    const int64_t boundary = n_tokens_live - n_tokens_live%alignment;
-    if (boundary <= 0 || boundary >= n_tokens_live) {
-        return nullptr; // already aligned (or nothing to keep): save the live state as-is
-    }
-    for (auto it = checkpoints.rbegin(); it != checkpoints.rend(); ++it) {
-        const auto & checkpoint = *it;
-        if (checkpoint && checkpoint->n_tokens > 0 && checkpoint->n_tokens <= boundary &&
-                !checkpoint->data_tgt.empty()) {
-            return checkpoint;
-        }
-    }
-    return nullptr;
-}
-
-inline bool server_draft_context_owns_state(bool has_draft_context, bool draft_memory_is_shared) {
-    return has_draft_context && !draft_memory_is_shared;
-}
-
-struct server_prompt_cache_state_io {
-    bool has_draft;
-    bool has_speculative;
-    std::function<bool(
-            const uint8_t *, size_t,
-            const uint8_t *, size_t,
-            const uint8_t *, size_t)> restore_transaction;
-};
-
-struct server_prompt_state_view {
-    const uint8_t * data = nullptr;
-    size_t size = 0;
-};
-
-struct server_prompt_restore_transaction_io {
-    bool restore_target;
-    bool restore_draft;
-    bool restore_speculative;
-    std::function<bool(server_prompt_state_kind, server_prompt_state_view)> prepare;
-    std::function<void(server_prompt_state_kind)> commit;
-};
-
-enum server_prompt_restore_reason {
-    SERVER_PROMPT_RESTORE_NONE,
-    SERVER_PROMPT_RESTORE_INVALID_IO,
-    SERVER_PROMPT_RESTORE_MISSING_REQUIRED_STATE,
-    SERVER_PROMPT_RESTORE_PREPARE_REJECTED,
-};
-
-struct server_prompt_restore_result {
-    bool success = false;
-    bool has_component = false;
-    server_prompt_state_kind component = SERVER_PROMPT_STATE_MAIN;
-    server_prompt_restore_reason reason = SERVER_PROMPT_RESTORE_NONE;
-};
-
-struct server_prompt_restore_timings {
-    int64_t prepare_us = 0;
-    int64_t commit_us = 0;
-};
-
-server_prompt_restore_result server_prompt_restore_transaction_diagnostic(
-        server_prompt_state_view target,
-        server_prompt_state_view draft,
-        server_prompt_state_view speculative,
-        const server_prompt_restore_transaction_io & io,
-        server_prompt_restore_timings * timings = nullptr);
-
-bool server_prompt_restore_transaction(
-        server_prompt_state_view target,
-        server_prompt_state_view draft,
-        server_prompt_state_view speculative,
-        const server_prompt_restore_transaction_io & io);
-
-bool server_prompt_restore_transaction(
-        llama_context * target,
-        llama_context * draft,
-        common_speculative * speculative,
-        llama_seq_id seq_id,
-        llama_state_seq_flags flags,
-        server_prompt_state_view target_state,
-        server_prompt_state_view draft_state,
-        server_prompt_state_view speculative_state,
-        bool restore_target,
-        bool restore_draft,
-        bool restore_speculative);
-
-server_prompt_restore_result server_prompt_restore_transaction_diagnostic(
-        llama_context * target,
-        llama_context * draft,
-        common_speculative * speculative,
-        llama_seq_id seq_id,
-        llama_state_seq_flags flags,
-        server_prompt_state_view target_state,
-        server_prompt_state_view draft_state,
-        server_prompt_state_view speculative_state,
-        bool restore_target,
-        bool restore_draft,
-        bool restore_speculative,
-        server_prompt_restore_timings * timings = nullptr);
-
-struct server_prompt_data {
-    std::vector<uint8_t> main;
-    std::vector<uint8_t> drft;
-    std::vector<uint8_t> spec;
-
-    size_t size() const {
-        return main.capacity() + drft.capacity() + spec.capacity();
-    }
-};
-
-struct server_prompt_cache_state {
-    server_prompt prompt;
-    server_prompt_data data;
-    const llama_model * model = nullptr;
-    uint64_t model_instance = 0;
-    std::string layout_tgt;
-    std::string layout_dft;
-    llama_pos pos_tgt = -1;
-    llama_pos pos_dft = -1;
-    uint64_t checksum = 0;
-    bool native_ram = false;
-    std::array<uint8_t, 32> native_sha256{};
-    bool quarantined = false;
-
-    bool has_draft() const { return !data.drft.empty(); }
-    uint64_t digest() const;
-
-    size_t private_size() const {
-        return sizeof(*this) + 2*sizeof(void *) + data.size() + prompt.tokens.cache_size() +
-            layout_tgt.capacity() + layout_dft.capacity() + prompt.checkpoints.size()*
-            (sizeof(std::shared_ptr<const common_prompt_checkpoint>) + 2*sizeof(void *));
-    }
-
-size_t size() const {
-        size_t res = private_size();
-        for (const auto & ckpt : prompt.checkpoints) { res += ckpt->size() + 2*sizeof(void *); }
-        return res;
-    }
-
-    // Payload-only accounting: serialized target/draft/speculative bytes and
-    // shared checkpoint buffers. Container/token capacity and allocator
-    // overhead are intentionally excluded.
-    size_t accounted_size() const {
-        size_t res = data.size();
-        for (const auto & ckpt : prompt.checkpoints) { res += ckpt->size() + 2*sizeof(void *); }
-        return res;
-    }
-
-};
-
-enum class server_prompt_cache_result { unchanged, hit, miss, needs_bootstrap };
-
-struct common_speculative;
-
-struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-        this->limit_tokens = limit_tokens;
-    }
-
-    std::list<server_prompt_cache_state> states;
-
-    // in bytes, 0 = no limit
-    size_t limit_size = 0;
-
-    // in tokens, 0 = no limit
-    size_t limit_tokens = 0;
-
-uint64_t admission_attempts = 0;
-    uint64_t admission_successes = 0;
-    uint64_t admission_failures = 0;
-    uint64_t restore_attempts = 0;
-    uint64_t restore_successes = 0;
-    uint64_t restore_failures = 0;
-
-    // Payload-only accounting: serialized target/draft/speculative bytes and
-    // deduplicated shared checkpoint buffers. Container/token capacity and
-    // allocator overhead are intentionally excluded.
-    size_t accounted_size() const;
-
-    size_t size(const server_prompt_cache_state * extra = nullptr) const;
-
-    size_t n_tokens() const;
-
-    std::string last_reason;
-    bool native_context_invalidated = false;
-
-    bool save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft,
-            common_speculative * spec, llama_seq_id id_slot);
-
-    server_prompt_cache_result load(server_prompt & prompt, const server_tokens & tokens_new,
-            llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, llama_seq_id id_slot,
-            const server_prompt_cache_state * excluded = nullptr,
-            server_prompt_restore_timings * timings = nullptr,
-            int32_t reuse_alignment = 1, uint32_t native_rollback_limit = UINT32_MAX);
-
-    server_prompt_cache_result restore(server_prompt & prompt, const server_prompt_cache_state & state,
-            llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, llama_seq_id id_slot);
-
-    bool make_room(size_t bytes, const server_prompt_cache_state * incoming = nullptr,
-            const server_prompt_cache_state * keep = nullptr);
-    bool reserve_transient(size_t bytes);
-    // Reserve only currently free cache budget. Unlike reserve_transient(),
-    // this never evicts a reusable state, including when admission fails.
-    bool reserve_transient_without_eviction(size_t bytes);
-    void release_transient(size_t bytes);
-    size_t evictions = 0;
-
-    void update();
-
-private:
-    size_t transient_bytes = 0;
-    bool restore_invalid = false;
-    bool save_native(const server_prompt &, llama_context *, llama_seq_id, size_t, llama_pos);
-    server_prompt_cache_result restore_native(server_prompt &, const server_prompt_cache_state &,
-                                              llama_context *, llama_seq_id, bool);
-    server_prompt_cache_result restore_impl(server_prompt & prompt, const server_prompt_cache_state & state,
-            llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, llama_seq_id id_slot,
-            bool copy_prompt, bool allow_bootstrap, server_prompt_restore_timings * timings = nullptr);
 };
 
 // used exclusively by router mode

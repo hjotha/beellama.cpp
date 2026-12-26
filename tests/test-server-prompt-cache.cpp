@@ -2,7 +2,7 @@
 #include "../src/llama-ext.h"
 #include "../src/llama-memory.h"
 #include "../src/llama-model.h"
-#include "server-task.h"
+#include "server-slot-sched.h"
 #include "speculative.h"
 
 #include <algorithm>

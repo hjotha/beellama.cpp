@@ -40,6 +40,7 @@ public:
                             /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
+                     bool   rs_replay,
                      bool   offload_rs,
                             /* backends */
     const std::vector<ggml_backend_t> & layer_backends,

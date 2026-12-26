@@ -17,6 +17,7 @@ def main() -> None:
     expected = {
         "release-dispatch.yml",
         "release-preview-dispatch.yml",
+        "release-queue-retry.yml",
         "release.yml",
     }
     actual = {path.name for path in WORKFLOWS.glob("*.y*ml")}
@@ -35,19 +36,23 @@ def main() -> None:
     )
 
     cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-    for component, value in (("MAJOR", 0), ("MINOR", 5), ("PATCH", 0)):
+    for component, value in (("MAJOR", 0), ("MINOR", 5), ("PATCH", 2)):
         require(
             f"set(LLAMA_VERSION_{component} {value})" in cmake,
-            f"v0.5.0 metadata has the wrong {component.lower()} version",
+            f"v0.5.2 metadata has the wrong {component.lower()} version",
         )
 
     require(
         'option(LLAMA_BUILD_IS_DEV "llama: dev build" OFF)' in cmake,
-        "v0.5.0 must default to non-development build metadata",
+        "v0.5.2 must default to non-development build metadata",
     )
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    require(changelog.startswith("# Changelog\n\n## v0.5.0\n"),
-            "the v0.5.0 entry must lead the changelog")
+    require(changelog.startswith("# Changelog\n\n## v0.5.2\n"),
+            "the v0.5.2 entry must lead the changelog")
+    require("\n## v0.5.1\n" in changelog,
+            "the prior v0.5.1 entry must remain in the changelog")
+    require("\n## v0.5.0\n" in changelog,
+            "the prior v0.5.0 entry must remain in the changelog")
     require("## v0.4.10" not in changelog,
             "v0.4.10 changes belong to the combined v0.5.0 release")
 
@@ -55,6 +60,7 @@ def main() -> None:
     preview_dispatch = (WORKFLOWS / "release-preview-dispatch.yml").read_text(encoding="utf-8")
     stable_dispatch = (WORKFLOWS / "release-dispatch.yml").read_text(encoding="utf-8")
     make_release = (WORKFLOWS / "make-release.yml").read_text(encoding="utf-8")
+    queue_retry = (WORKFLOWS / "release-queue-retry.yml").read_text(encoding="utf-8")
     setup_ccache = (ACTIONS / "setup-ccache/action.yml").read_text(encoding="utf-8")
 
     require(
@@ -65,14 +71,13 @@ def main() -> None:
         "cache_channel: ${{ steps.meta.outputs.cache_channel }}" in release,
         "release metadata must expose the v* cache channel",
     )
-    require(
-        "cache_parent_channel: ${{ steps.meta.outputs.cache_parent_channel }}" in release,
-        "release metadata must expose the nearest compatible predecessor cache channel",
-    )
     require("ccache_ref" not in release, "cache channel and cache owner ref must not be conflated")
+    metadata = release.split("\n  release-meta:\n", 1)[1].split("\n  macos-arm64:\n", 1)[0]
     require(
-        release.find("- name: Prune stale release caches") < release.find("- name: Clone"),
-        "stale release caches must be pruned before checkout and cache restoration",
+        "- name: Prune stale release caches" in metadata
+        and metadata.index("- name: Resolve release metadata") < metadata.index("- name: Prune stale release caches")
+        and "CACHE_CHANNEL: ${{ steps.meta.outputs.cache_channel }}" in metadata,
+        "release metadata must validate the cache channel before pruning and before build jobs restore ccache",
     )
     require(
         "github.rest.repos.listBranches" in release
@@ -83,10 +88,6 @@ def main() -> None:
     require(
         'git merge-base --is-ancestor "${branch_commit}" "${source_sha}"' in release,
         "stable releases must verify that the matching v* branch is an ancestor of the tag",
-    )
-    require(
-        "resolve-release-cache-parent.py" in release,
-        "release metadata must resolve the predecessor cache channel from live version branches",
     )
     require(
         "cuda-architecture-compile" not in release,
@@ -237,8 +238,8 @@ def main() -> None:
             "all 11 compilation job definitions must restore and checkpoint ccache")
     require(release.count("- name: Clone workflow-owned build helpers") == 11,
             "every build must load its CI helpers independently of the source revision")
-    require(release.count("restore-keys: release-${{ needs.release-meta.outputs.cache_parent_channel }}-") == setup_count,
-            "every backend/toolchain cache must retain the parent-channel fallback")
+    require("restore-keys: release-" not in release,
+            "builds must only restore ccache for the current release version")
     require("CACHE_SAVE_DEADLINE" not in release and "330 * 60" not in release,
             "the old job-start deadline must be removed")
     require(release.count("cache-build-deadline.py -- cmake --build") == build_count,
@@ -309,6 +310,15 @@ def main() -> None:
                 f"{downstream} must wait for the successful-build decision")
     require('options: ["0", "1", "2"]' in release and "inputs.retry_root || github.run_id" in release,
             "automatic retries must have a bounded attempt and stable chain identity")
+    require("\n  workflow_dispatch:\n" in queue_retry and "\n  workflow_run:\n" not in queue_retry
+            and "github.ref == 'refs/heads/main'" in queue_retry,
+            "bot-dispatched releases must explicitly dispatch the main-owned retry workflow")
+    require("inputs.run_id" in queue_retry and "cancel-in-progress: false" in queue_retry,
+            "native queue retry controllers must serialize by target run")
+    require("actions: write" in queue_retry and "checks: read" in queue_retry
+            and "contents: write" not in queue_retry and "persist-credentials: false" in queue_retry
+            and "ref: ${{ github.workflow_sha }}" in queue_retry,
+            "native queue retry code and permissions must belong to the controller workflow")
     require(
         "needs.release-meta.outputs.cache_channel" in release,
         "release cache keys must use the branch cache channel",

@@ -115,7 +115,8 @@ target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR} ../vendor
 target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
-target_link_libraries(llama PUBLIC ggml PRIVATE llama-sinq-optimizer)
+find_package(Threads REQUIRED)
+target_link_libraries(llama PUBLIC ggml PRIVATE llama-sinq-optimizer Threads::Threads)
 
 if (GGML_EXL3)
     target_compile_definitions(llama PRIVATE LLAMA_USE_EXL3)

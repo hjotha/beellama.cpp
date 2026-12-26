@@ -1369,7 +1369,7 @@ static void run_case(const env_t & env, const cfg_t & c) {
         // merged node keeps the default precision and the run is not bit
         // reproducible: A/A2 differed by exactly one float ULP and the same
         // case moved 1.64e-04 <-> 3.35e-03 across runs.
-        ggml_flash_attn_ext_set_prec(fa1, GGML_PREC_F32);
+        CHECK(ggml_prec_set_acc(fa1, GGML_PREC_F32));
         lse1 = ggml_flash_attn_ext_lse_out(gctx, fa1);
         o1_rot = fa1;
         if (getenv("F4_RP_KDISC")) {

@@ -8,7 +8,7 @@
 // I/O) that must never publish a partial cache or destroy the source.
 
 #include "common.h"
-#include "server-task.h"
+#include "server-slot-sched.h"
 #include "llama-cpp.h"
 #include "../src/llama-kvarn.h"
 #include "../src/llama-state-q4.h"

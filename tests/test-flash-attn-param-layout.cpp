@@ -61,7 +61,7 @@ void set_hints(ggml_tensor * fa, int domain, int force_vec) {
     fa->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_WINDOW_CHUNK] = 128;
     fa->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_NON_CAUSAL_MASK] = 1;
     ggml_flash_attn_ext_set_n_kv_max(fa, 8);
-    ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
+    check(ggml_prec_set_acc(fa, GGML_PREC_F32), "cannot set precision hint");
 }
 void run(int domain, bool hints_first) {
     // Tensor metadata lives in this real, aligned stack arena. On 64-bit

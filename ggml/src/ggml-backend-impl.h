@@ -57,8 +57,9 @@ extern "C" {
         void *       (*get_base)     (ggml_backend_buffer_t buffer);
         // (optional) initialize a tensor in the buffer (eg. add tensor extras)
         enum ggml_status (*init_tensor)(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor);
-        // tensor data access
+        // (optional) fill tensor data with a value, ggml_backend_tensor_memset falls back to set_tensor
         void         (*memset_tensor)(ggml_backend_buffer_t buffer,       struct ggml_tensor * tensor,     uint8_t value, size_t offset, size_t size);
+        // tensor data access
         void         (*set_tensor)   (ggml_backend_buffer_t buffer,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
         void         (*get_tensor)   (ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size);
         // (optional) 2d data copies
@@ -113,6 +114,12 @@ extern "C" {
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
 
+    bool ggml_backend_meta_supports_async_host_input(ggml_backend_t backend);
+    bool ggml_backend_meta_can_set_host_input_async(ggml_backend_t backend, const struct ggml_tensor * tensor);
+    bool ggml_gallocr_reserve_existing(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids);
+    enum ggml_status ggml_backend_meta_graph_compute_adjacent(
+            ggml_backend_t backend, struct ggml_cgraph * graph, uint64_t first_uid, int split_index);
+
     //
     // Backend (stream)
     //
@@ -124,6 +131,15 @@ extern "C" {
         // keep `tensor` allocated at least until `until` (a node of the same graph) has been computed
         // can be called multiple times for the same tensor: the longest lifetime applies
         void (*add_alloc_dep)(void * user_data, struct ggml_tensor * tensor, struct ggml_tensor * until);
+
+        // reserve `nbytes` of memory in the compute buffer of the backend, e.g. for data that several nodes share
+        // the memory is reserved from before `first` is computed until `last` has been computed: outside of that range the
+        // allocator can give it to other tensors, so its contents do not carry over between evaluations of the graph
+        // `first` and `last` are nodes of the same graph, and `last` must not come before `first` in the optimized graph
+        // returns a 1-d GGML_TYPE_I8 tensor that is not a node of the graph, its data is set when the graph is allocated
+        // the backend can keep references to the tensor itself until the scheduler splits the next graph
+        struct ggml_tensor * (*add_scratch)(void * user_data, size_t nbytes, struct ggml_tensor * first, struct ggml_tensor * last);
+
         void * user_data;
     };
 

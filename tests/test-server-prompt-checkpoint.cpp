@@ -1,4 +1,5 @@
 #include "../tools/server/server-task.h"
+#include "../tools/server/server-slot-sched.h"
 
 #undef NDEBUG
 #include <cassert>
@@ -17,6 +18,27 @@ static void speculative_rollback_checkpoint_boundary() {
     assert(!server_speculative_rollback_requires_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_RS, reserve, reserve));
     assert( server_speculative_rollback_requires_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_RS, reserve, reserve + 1));
     assert( server_speculative_rollback_requires_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_RS, 0, 1));
+
+    // Mixed MTP (reserve 2) and n-gram drafts, issue #215. The number of
+    // returned tokens includes the next sampled token.
+    const auto needs_replay = [](size_t draft, size_t returned) {
+        return server_speculative_needs_replay(
+                server_speculative_rollback_requires_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_RS, 2, draft),
+                draft, returned);
+    };
+    assert( needs_replay(6, 6));
+    assert( needs_replay(32, 31));
+    assert( needs_replay(32, 1));
+    assert(!needs_replay(32, 33));
+    assert(!needs_replay(2, 1));
+
+    llama_tokens accepted = { 9, 8, 7, 6 };
+    assert(server_speculative_take_guard_token(accepted, false) == LLAMA_TOKEN_NULL);
+    assert(accepted.size() == 4);
+    const auto guard_token = server_speculative_take_guard_token(accepted, true);
+    assert(guard_token == 6);
+    assert((accepted == llama_tokens{ 9, 8, 7 }));
+    assert(!needs_replay(accepted.size(), accepted.size() + 1));
 
     assert(!server_prompt_reuse_requires_checkpoint_search(false, 0, 528));
     assert( server_prompt_reuse_requires_checkpoint_search(false, 512, 512));
@@ -730,14 +752,10 @@ int main() {
         assert(clone.checkpoints.size() == 1);
         assert(clone.checkpoints.front().get() == prompt.checkpoints.front().get());
 
-        server_prompt_cache_state state {
-            /*.prompt =*/ std::move(prompt),
-            /*.data =*/ {
-                /*.main =*/ std::vector<uint8_t>(64),
-                /*.drft =*/ std::vector<uint8_t>(32),
-                /*.spec =*/ { },
-            },
-        };
+        server_prompt_cache_state state;
+        state.prompt = std::move(prompt);
+        state.data.main.resize(64);
+        state.data.drft.resize(32);
         const auto & ckpt_ptr = state.prompt.checkpoints.front();
         assert(state.accounted_size() == 96 + sizeof(common_prompt_checkpoint) +
                 ckpt_ptr->data_tgt.capacity() + ckpt_ptr->data_dft.capacity() +

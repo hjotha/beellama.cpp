@@ -554,7 +554,7 @@ static std::vector<float> run_attached_tail_attention(
                 ctx, out, kt, vt, tail_mask, query_order, run_desc);
     }
     if (reference_case == 1 || reference_case == 3) ggml_prefill_reference_set(out, GGML_PREFILL_REFERENCE_SHIFTED);
-    ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+    ggml_prec_set_acc(out, GGML_PREC_F32);
     ggml_tensor * lse = export_lse ? ggml_flash_attn_ext_lse_out(ctx, out) : nullptr;
 
     if (!ggml_backend_supports_op(backend, out)) {

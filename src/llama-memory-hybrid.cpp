@@ -28,6 +28,7 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
+                     bool   rs_replay,
                      bool   offload_kv,
                      bool   offload_rs,
                      bool   unified,
@@ -79,6 +80,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         rs_size,
         n_seq_max,
         n_rs_seq,
+        rs_replay,
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr
@@ -168,7 +170,9 @@ llama_ubatch llama_ubatch_subset(const llama_ubatch & src, const std::vector<int
     data->n_seq_id.resize(out.n_tokens);
     data->seq_id.resize(out.n_tokens);
     data->output.resize(out.n_tokens);
-    if (src.decision_order) data->decision_order.resize(out.n_tokens);
+    if (src.span)       data->span.resize(out.n_tokens);
+    if (src.span_type)  data->span_type.resize(out.n_tokens);
+    if (src.attn_scope) data->attn_scope.resize(out.n_tokens);
     if (src.data && !src.data->batch_idxs.empty()) data->batch_idxs.resize(out.n_tokens);
     for (uint32_t s = 0; s < src.n_seqs_unq; ++s) {
         data->seq_id_unq.push_back(src.seq_id_unq[s]);
@@ -210,7 +214,9 @@ llama_ubatch llama_ubatch_subset(const llama_ubatch & src, const std::vector<int
         if (!data->batch_idxs.empty()) data->batch_idxs[i] = src.data->batch_idxs[t];
         data->n_seq_id[i] = src.n_seq_id[t];
         data->output[i]  = src.output[t];
-        if (src.decision_order) data->decision_order[i] = src.decision_order[t];
+        if (src.span)       data->span[i]       = src.span[t];
+        if (src.span_type)  data->span_type[i]  = src.span_type[t];
+        if (src.attn_scope) data->attn_scope[i] = src.attn_scope[t];
         data->seq_id[i]  = data->seq_id_data.data() + id_offset[i];
     }
     for (uint32_t s = 0; s < src.n_seqs_unq; ++s) {
@@ -230,7 +236,9 @@ llama_ubatch llama_ubatch_subset(const llama_ubatch & src, const std::vector<int
     out.seq_id_unq = data->seq_id_unq.data();
     out.seq_idx    = data->seq_idx.data();
     out.output     = data->output.data();
-    out.decision_order = data->decision_order.empty() ? nullptr : data->decision_order.data();
+    out.span       = data->span.empty()       ? nullptr : data->span.data();
+    out.span_type  = data->span_type.empty()  ? nullptr : data->span_type.data();
+    out.attn_scope = data->attn_scope.empty() ? nullptr : data->attn_scope.data();
 
     return out;
 }

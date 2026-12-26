@@ -2448,11 +2448,21 @@ static bool test_bootstrap_seed(common_init_result & init, common_speculative * 
         }
         ++rejected;
     }
-    float * row = llama_get_embeddings_nextn_ith(target, batch.n_tokens - 1);
+    const int32_t last = batch.n_tokens - 1;
+    std::vector<float> device_row(llama_model_n_embd_out(init.model()));
+    const bool on_device = llama_get_embeddings_nextn_rows(target, last, 1, device_row.data());
+    float * row = on_device ? device_row.data() : llama_get_embeddings_nextn_ith(target, last);
+    if (!row || carry.size() != 4*sizeof(uint32_t) + device_row.size()*sizeof(float) ||
+            std::memcmp(carry.data() + 4*sizeof(uint32_t), row, device_row.size()*sizeof(float)) != 0) {
+        LOG_ERR("bootstrap: carry differs from the decoded target row\n");
+        return false;
+    }
     const float real_value = row[0];
     row[0] = std::numeric_limits<float>::quiet_NaN();
+    if (on_device && !llama_set_embeddings_nextn_rows(target, last, 1, row)) { return false; }
     const bool accepted_nan = common_speculative_bootstrap(spec, batch, decode_id);
     row[0] = real_value;
+    if (on_device && !llama_set_embeddings_nextn_rows(target, last, 1, row)) { return false; }
     if (accepted_nan) { return false; }
     ++rejected;
     std::vector<uint8_t> unchanged;
@@ -2864,6 +2874,11 @@ static bool test_context_lifecycle(common_params params, bool mtp, bool fail_pre
                 return false;
             }
             invalid = effective;
+            // Force an ordinary quantized V cache. KVarN would override
+            // this combination and enable FlashAttention during setup.
+            invalid.kvarn = llama_kvarn_default_params();
+            invalid.cache_kvarn_bits_k = invalid.cache_kvarn_bits_v = 0;
+            invalid.cache_type_k = GGML_TYPE_F16;
             invalid.cache_type_v = GGML_TYPE_Q4_0;
             invalid.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
             if (init->recreate_context(invalid) || init->context() || init->sampler(0) || init->model() != model) {

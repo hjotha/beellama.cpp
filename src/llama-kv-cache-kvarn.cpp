@@ -2497,16 +2497,6 @@ ggml_tensor * llama_kv_cache_kvarn_context::build_input_tail_body_idxs(ggml_cont
     return base()->build_input_tail_body_idxs(ctx);
 }
 
-ggml_tensor * llama_kv_cache_kvarn_context::build_input_k_rot(ggml_context * ctx) const {
-    if (has_standard_cache()) return cache->standard_build_input_k_rot(ctx);
-    return base()->build_input_k_rot(ctx);
-}
-
-ggml_tensor * llama_kv_cache_kvarn_context::build_input_v_rot(ggml_context * ctx) const {
-    if (has_standard_cache()) return cache->standard_build_input_v_rot(ctx);
-    return base()->build_input_v_rot(ctx);
-}
-
 ggml_tensor * llama_kv_cache_kvarn_context::build_input_kvarn_mat_idxs(ggml_context * ctx) const {
     // SWA and compact reads use one index per output cache cell. Shared
     // multi-stream reads need one high-watermark index per target stream so
@@ -2850,6 +2840,35 @@ void llama_kv_cache_kvarn_context::set_input_k_shift(ggml_tensor * dst) const {
     base()->set_input_k_shift(dst);
 }
 
+std::vector<ggml_tensor *> llama_kv_cache_kvarn_context::get_k_rot() const {
+    if (has_standard_cache()) {
+        return cache->get_standard_cache()->get_k_rot();
+    }
+    auto result = base()->get_k_rot();
+    std::fill(result.begin(), result.end(), nullptr);
+    return result;
+}
+
+std::vector<ggml_tensor *> llama_kv_cache_kvarn_context::get_v_rot() const {
+    if (has_standard_cache()) {
+        return cache->get_standard_cache()->get_v_rot();
+    }
+    auto result = base()->get_v_rot();
+    std::fill(result.begin(), result.end(), nullptr);
+    return result;
+}
+
+void llama_kv_cache_kvarn_context::set_input_attn_mask(
+        const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    GGML_ASSERT(!attn_mask.rows);
+    if (uses_compact_read_indices()) {
+        cache->get_metadata_cache()->set_input_attn_mask_mapped(
+                attn_mask, ubatch, causal_attn, compact_read_plan());
+    } else {
+        base()->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+    }
+}
+
 void llama_kv_cache_kvarn_context::set_input_kq_mask(
         ggml_tensor * dst,
         const llama_ubatch * ubatch,
@@ -2899,36 +2918,13 @@ void llama_kv_cache_kvarn_context::set_input_pos_bucket(ggml_tensor * dst, const
     base()->set_input_pos_bucket(dst, ubatch);
 }
 
-void llama_kv_cache_kvarn_context::set_input_k_rot(ggml_tensor * dst) const {
-    if (has_standard_cache()) {
-        cache->standard_set_input_k_rot(dst);
-        return;
+void llama_kv_cache_kvarn_context::set_input_relative_pos(
+        ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+    if (uses_compact_read_indices()) {
+        cache->get_metadata_cache()->set_input_relative_pos_mapped(dst, ubatch, extent, compact_read_plan());
+    } else {
+        base()->set_input_relative_pos(dst, ubatch, extent);
     }
-    base()->set_input_k_rot(dst);
-}
-
-void llama_kv_cache_kvarn_context::set_input_v_rot(ggml_tensor * dst) const {
-    if (has_standard_cache()) {
-        cache->standard_set_input_v_rot(dst);
-        return;
-    }
-    base()->set_input_v_rot(dst);
-}
-
-void llama_kv_cache_kvarn_context::set_input_k_rot_backend(ggml_tensor * dst) const {
-    if (has_standard_cache()) {
-        cache->standard_set_input_k_rot_backend(dst);
-        return;
-    }
-    base()->set_input_k_rot_backend(dst);
-}
-
-void llama_kv_cache_kvarn_context::set_input_v_rot_backend(ggml_tensor * dst) const {
-    if (has_standard_cache()) {
-        cache->standard_set_input_v_rot_backend(dst);
-        return;
-    }
-    base()->set_input_v_rot_backend(dst);
 }
 
 void llama_kv_cache_kvarn_context::set_input_kvarn_rot(ggml_tensor * dst) const {
@@ -8003,28 +7999,26 @@ ggml_tensor * llama_kv_cache_kvarn::local_standard_cpy_v(
     return local_cache ? local_cache->cpy_v(ctx, current, indices, il, sinfo) : nullptr;
 }
 
-ggml_tensor * llama_kv_cache_kvarn::standard_build_input_k_rot(ggml_context * ctx) const {
-    return standard_cache ? standard_cache->build_input_k_rot(ctx) : nullptr;
+// Legacy k_rot/v_rot graph input shims: upstream replaced build_input_{k,v}_rot /
+// set_input_{k,v}_rot with pre-allocated get_{k,v}_rot() tensors on llama_kv_cache.
+ggml_tensor * llama_kv_cache_kvarn::standard_build_input_k_rot(ggml_context * /*ctx*/) const {
+    return nullptr;
 }
 
-ggml_tensor * llama_kv_cache_kvarn::standard_build_input_v_rot(ggml_context * ctx) const {
-    return standard_cache ? standard_cache->build_input_v_rot(ctx) : nullptr;
+ggml_tensor * llama_kv_cache_kvarn::standard_build_input_v_rot(ggml_context * /*ctx*/) const {
+    return nullptr;
 }
 
-void llama_kv_cache_kvarn::standard_set_input_k_rot(ggml_tensor * tensor) const {
-    if (standard_cache && tensor) standard_cache->set_input_k_rot(tensor);
+void llama_kv_cache_kvarn::standard_set_input_k_rot(ggml_tensor * /*tensor*/) const {
 }
 
-void llama_kv_cache_kvarn::standard_set_input_v_rot(ggml_tensor * tensor) const {
-    if (standard_cache && tensor) standard_cache->set_input_v_rot(tensor);
+void llama_kv_cache_kvarn::standard_set_input_v_rot(ggml_tensor * /*tensor*/) const {
 }
 
-void llama_kv_cache_kvarn::standard_set_input_k_rot_backend(ggml_tensor * tensor) const {
-    if (standard_cache && tensor) standard_cache->set_input_k_rot_backend(tensor);
+void llama_kv_cache_kvarn::standard_set_input_k_rot_backend(ggml_tensor * /*tensor*/) const {
 }
 
-void llama_kv_cache_kvarn::standard_set_input_v_rot_backend(ggml_tensor * tensor) const {
-    if (standard_cache && tensor) standard_cache->set_input_v_rot_backend(tensor);
+void llama_kv_cache_kvarn::standard_set_input_v_rot_backend(ggml_tensor * /*tensor*/) const {
 }
 
 void llama_kv_cache_kvarn::standard_cache_set_input_kq_mask(

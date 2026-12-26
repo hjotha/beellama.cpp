@@ -109,7 +109,7 @@ struct common_speculative_draft_params {
     std::vector<common_speculative_token_dist> * dists = nullptr;
 
     float temperature = 0.0f;
-    // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash (DFlash2 only) sample
+    // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
     // the target's temp and seed, read only when the drafter samples probabilistically
@@ -118,6 +118,9 @@ struct common_speculative_draft_params {
 
     // per-draft p_min override (< 0 = inherit implementation default)
     float    p_min = -1.0f;
+
+    // Physical DFlash1 draft depth selected by the adaptive controller.
+    int32_t dflash1_n_max = -1;
 };
 
 inline void common_speculative_truncate_draft(common_speculative_draft_params & params) {
@@ -151,6 +154,12 @@ bool common_speculative_bootstrap(common_speculative * spec, const llama_batch &
 // Allocation-free readiness for resident-weight MTP; checks carry and target/draft KV
 // boundaries before the next draft. Other modes keep their existing behavior.
 bool common_speculative_is_ready(common_speculative * spec, llama_seq_id seq_id, llama_pos next_pos);
+
+// Single-slot DFlash1 device-feature optimization. All row indices refer to
+// the target's layer input buffer and positions must belong to the same sequence.
+bool common_speculative_dflash_can_defer(common_speculative * spec);
+bool common_speculative_dflash_inject_rows(common_speculative * spec, llama_seq_id seq_id,
+        int32_t first_row, llama_pos first_pos, int32_t count);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 // False means resident MTP carry/KV is not aligned; no draft implementation is run.

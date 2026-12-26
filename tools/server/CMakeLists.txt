@@ -32,7 +32,7 @@ add_library(${TARGET} STATIC
     server-context.h
     server-mixed-kv-handoff.cpp
     server-mixed-kv-handoff.h
-server-loop-guard.cpp
+    server-loop-guard.cpp
     server-loop-guard.h
     server-gpu-power.cpp
     server-gpu-power.h
@@ -46,6 +46,8 @@ server-loop-guard.cpp
     server-mcp.h
     server-schema.cpp
     server-schema.h
+    server-slot-sched.cpp
+    server-slot-sched.h
     ${F4_TEST_LOGIT_CAPTURE_SOURCES}
 )
 
@@ -68,6 +70,7 @@ target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd vendor::hash ${CMAKE_THREAD_LIBS_INIT} ${CMAKE_DL_LIBS})
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(${TARGET} PRIVATE vendor::hash)
 
 # llama-server-impl: server logic, reusable by app
 

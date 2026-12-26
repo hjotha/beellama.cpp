@@ -32,7 +32,7 @@
 
 #include "common.h"
 #include "arg.h"
-#include "server-task.h"
+#include "server-slot-sched.h"
 
 #include <cmath>
 #include <cstdio>

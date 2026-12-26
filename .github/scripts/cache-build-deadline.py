@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 
 
 CHECKPOINT_SECONDS = 110 * 60
@@ -18,24 +19,65 @@ def set_checkpoint(value: bool) -> None:
         output.write(f"checkpoint={'true' if value else 'false'}\n")
 
 
+def signal_process_group(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def wait_for_macos_group(pgid: int, seconds: float) -> list[str]:
+    deadline = time.monotonic() + seconds
+    while True:
+        processes = subprocess.check_output(
+            ["/bin/ps", "-ax", "-o", "pgid=", "-o", "pid=", "-o", "state="], text=True, timeout=5,
+        )
+        remaining = []
+        for row in processes.splitlines():
+            group, pid, state = row.split()
+            if int(group) == pgid and not state.startswith("Z"):
+                remaining.append(f"{pid}/{state}")
+        if not remaining:
+            return remaining
+        delay = deadline - time.monotonic()
+        if delay <= 0:
+            return remaining
+        time.sleep(min(0.1, delay))
+
+
+def stop_macos_group(pgid: int) -> None:
+    for sig, seconds in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+        denied = None
+        try:
+            signal_process_group(pgid, sig)
+        except PermissionError as error:
+            # XNU can deny a group signal while members are exiting. Wait for
+            # those processes to disappear or become zombies before saving.
+            denied = error
+        remaining = wait_for_macos_group(pgid, seconds)
+        if not remaining:
+            return
+    raise RuntimeError(f"Compiler process group {pgid} did not stop (PID/state: {', '.join(remaining)})") from denied
+
+
 def stop_tree(process) -> None:
     if os.name == "nt":
         process.stop_tree()
+    elif sys.platform == "darwin":
+        # Keep the leader unreaped until the group is drained so its PID cannot
+        # be reused while we are still signalling the group it created.
+        stop_macos_group(process.pid)
+        process.wait(timeout=5)
+        return
     else:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        signal_process_group(process.pid, signal.SIGTERM)
         try:
             process.wait(timeout=30)
         except subprocess.TimeoutExpired:
             pass
         # The leader may exit before compiler children, including children that
         # ignore SIGTERM. Always terminate the remaining process group as well.
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        signal_process_group(process.pid, signal.SIGKILL)
     process.wait()
 
 

@@ -60,6 +60,7 @@ public:
                             /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
+                     bool   rs_replay,
                      bool   offload_kv,
                      bool   offload_rs,
                      bool   unified,

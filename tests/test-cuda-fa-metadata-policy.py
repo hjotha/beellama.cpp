@@ -17,7 +17,7 @@ program = r'''
 #include <cstdlib>
 
 constexpr int GGML_MAX_SRC = 12;
-enum ggml_type { GGML_TYPE_F32, GGML_TYPE_F16 };
+enum ggml_type { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I32 };
 struct ggml_tensor {
     ggml_tensor * src[GGML_MAX_SRC] = {};
     ggml_type type = GGML_TYPE_F32;
@@ -108,7 +108,25 @@ int main() {
         check(!ggml_cuda_flash_attn_validation_ok(0, &node), "missing Q/K/V accepted");
         node.src[i] = saved;
     }
-    std::puts("CUDA FA metadata-only guard: positive and negative cases passed");
+    ggml_tensor rows, attn_mask;
+    rows.type = GGML_TYPE_I32;
+    rows.data = &rows;
+    rows.ne[0] = attn_mask.ne[0] = 256;
+    rows.ne[1] = q.ne[3];
+    rows.ne[2] = rows.ne[3] = k.ne[3] = v.ne[3] = 1;
+    node.src[3] = &attn_mask; node.src[5] = &rows; node.src[8] = nullptr;
+    check(!ggml_cuda_flash_attn_validation_ok(0, &node), "row list on KVarN accepted");
+    k.kvarn_view = v.kvarn_view = false;
+    check(ggml_cuda_flash_attn_validation_ok(0, &node), "dense KV row list rejected");
+    support = false;
+    check(!ggml_cuda_flash_attn_validation_ok(0, &node), "row list bypassed backend support");
+    support = true;
+    ++rows.ne[1];
+    check(!ggml_cuda_flash_attn_validation_ok(0, &node), "invalid row count accepted");
+    --rows.ne[1];
+    node.src[8] = &meta;
+    check(!ggml_cuda_flash_attn_validation_ok(0, &node), "mixed row/metadata input accepted");
+    std::puts("CUDA FA metadata and KV rows: positive and negative cases passed");
 }
 '''
 

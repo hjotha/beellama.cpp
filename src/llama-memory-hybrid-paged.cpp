@@ -26,6 +26,7 @@ llama_memory_hybrid_paged::llama_memory_hybrid_paged(
                             /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
+                     bool   rs_replay,
                      bool   offload_rs,
                             /* backends */
     const std::vector<ggml_backend_t> & layer_backends,
@@ -58,6 +59,7 @@ llama_memory_hybrid_paged::llama_memory_hybrid_paged(
         rs_size,
         n_seq_max,
         n_rs_seq,
+        rs_replay,
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr

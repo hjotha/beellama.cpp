@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <initializer_list>
+#include <vector>
 
 static void test_kvarn(llama_model * model, llama_context_params params) {
     params.kvarn = llama_kvarn_params_for_type(LLAMA_KVARN_K4V4_G128);
@@ -59,6 +60,12 @@ static void test_kvarn(llama_model * model, llama_context_params params) {
             GGML_ASSERT(std::isfinite(a[i]) && std::abs(a[i] - b[i]) < 0.001f);
         }
     };
+    // Keep an independent reference before the one-token batches overwrite
+    // the live state. Comparing only the two restored contexts could miss a
+    // matching stale recurrent row in both.
+    const float * logits = llama_get_logits_ith(solo.get(), -1);
+    GGML_ASSERT(logits);
+    const std::vector<float> at_383(logits, logits + vocab_size);
     for (int32_t pos : { 384, 385, 386 }) {
         decode(shared.get(), pos, 1, 2);
         decode(solo.get(), pos, 1, 1);
@@ -71,6 +78,10 @@ static void test_kvarn(llama_model * model, llama_context_params params) {
     decode(shared.get(), 383, 1, 1);
     decode(solo.get(), 383, 1, 1);
     compare();
+    logits = llama_get_logits_ith(solo.get(), -1);
+    for (int32_t i = 0; i < vocab_size; ++i) {
+        GGML_ASSERT(std::abs(at_383[i] - logits[i]) < 0.001f);
+    }
     GGML_ASSERT(llama_perf_context(shared.get()).n_reused > 0);
 }
 
@@ -78,7 +89,9 @@ int main(int argc, char ** argv) {
     GGML_ASSERT(argc == 2 || argc == 3);
     llama_backend_init();
     auto * device = argc == 3 ? ggml_backend_dev_by_name(argv[2]) : nullptr;
-    GGML_ASSERT(argc == 2 || device);
+    if (argc == 3 && !device) {
+        return 77; // requested backend unavailable
+    }
     ggml_backend_dev_t devices[] = { device, nullptr };
     auto mparams = llama_model_default_params();
     mparams.devices = devices;

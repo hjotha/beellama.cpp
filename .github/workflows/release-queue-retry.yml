@@ -1,0 +1,39 @@
+name: Retry Release Queue Failures
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Release workflow run ID
+        required: true
+        type: string
+      run_attempt:
+        description: Release run attempt that requested the retry
+        required: true
+        type: string
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+concurrency:
+  group: release-queue-retry-${{ inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Rerun jobs cancelled while waiting for a runner
+        uses: actions/github-script@v8
+        with:
+          script: |
+            await require('./.github/scripts/retry-release.cjs').retryQueue({ github, context, core });

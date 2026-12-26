@@ -305,7 +305,8 @@ static bool is_serving_complete_plan(const wavefront_plan & plan) {
                 tile.range != llama_position_split::range_kind::OVERFLOW_RANGE || tile.pos_min < int64_t(plan.p) ||
                 int64_t(tile.pos_max) - tile.pos_min != int64_t(width - 1) || ub.n_tokens != width ||
                 ub.n_seq_tokens != width || ub.n_seqs != 1 || ub.n_seqs_unq != 1 ||
-                !ub.token || ub.embd || ub.embd_state || ub.type || ub.decision_order ||
+                !ub.token || ub.embd || ub.embd_state || ub.embd_row || ub.device_embd ||
+                ub.type || ub.span || ub.attn_scope ||
                 !ub.pos || !ub.seq_id || !ub.n_seq_id) return false;
         if (i && int64_t(plan.tiles[i - 1].pos_max) + 1 != tile.pos_min) return false;
         for (uint32_t j = 0; j < width; ++j) {

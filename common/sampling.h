@@ -112,13 +112,16 @@ llama_token common_sampler_sample_from_logits(struct common_sampler * gsmpl, con
 //
 // returns at least 1 token, up to idxs.size()
 //
+bool common_sampler_can_verify_greedily(const struct common_sampler & sampler);
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(
         struct common_sampler * gsmpl,
         struct llama_context  * ctx,
         const std::vector<int> & idxs,
         const llama_tokens    & draft,
         bool                    grammar_first = false,
-        const common_sampler_accept_callback & on_accept = {});
+        const common_sampler_accept_callback & on_accept = {},
+        bool                    allow_greedy_verification = false);
 
 // maximal-coupling verification for stochastic speculative decoding
 std::vector<llama_token> common_sampler_sample_and_accept_n(
@@ -168,7 +171,7 @@ std::string common_sampler_print(const struct common_sampler * gsmpl);
 // get a string representation of the last accepted tokens
 std::string common_sampler_prev_str(common_sampler * gsmpl, llama_context * ctx, int n);
 
-bool common_sampler_force_reasoning_end(struct common_sampler * gsmpl);
+bool common_sampler_force_reasoning_end(struct common_sampler * gsmpl, bool include_message = true);
 
 char        common_sampler_type_to_chr(enum common_sampler_type cnstr);
 std::string common_sampler_type_to_str(enum common_sampler_type cnstr);
